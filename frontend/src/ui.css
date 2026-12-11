@@ -544,6 +544,19 @@ input[type='color'] {
   border-radius: 2px;
 }
 
+.tool-link {
+  display: inline-block;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.tool-link:hover {
+  color: var(--contour);
+}
+
 .data-list {
   list-style: none;
   margin: 0;

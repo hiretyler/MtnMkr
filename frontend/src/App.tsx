@@ -485,6 +485,49 @@ export default function App() {
   // Suppresses the persistence write until the restore pass has run, so an
   // empty initial state cannot clobber a saved session before it loads.
   const restored = useRef(false)
+  const consumeGpxkitHandoff = useCallback(() => {
+    const p = new URLSearchParams(location.hash.slice(1))
+    if (p.get('import') !== 'gpxkit') return
+    try {
+      const raw = localStorage.getItem('gpxkit:handoff')
+      if (!raw) return
+      localStorage.removeItem('gpxkit:handoff')
+      const payload = JSON.parse(raw) as { name?: string; gpx?: string; ts?: number }
+      if (!payload?.gpx || (payload.ts && Date.now() - payload.ts > 10 * 60 * 1000)) return
+      const fileName = payload.name || 'gpxkit.gpx'
+      const parsed = parseGpx(payload.gpx)
+      const added: Overlay[] = []
+      for (const t of parsed.tracks) {
+        added.push({
+          id: uid(),
+          kind: 'track',
+          name: t.name === 'GPX track' ? fileName : t.name,
+          color: TRACK_COLORS[trackCount.current++ % TRACK_COLORS.length],
+          visible: true,
+          segments: t.segments,
+          source: fileName,
+        } satisfies TrackOverlay)
+      }
+      for (const pt of parsed.points) {
+        added.push({
+          id: uid(),
+          kind: 'note',
+          name: pt.name,
+          visible: true,
+          lon: pt.lon,
+          lat: pt.lat,
+          body: pt.body,
+          source: fileName,
+        } satisfies NoteOverlay)
+      }
+      if (added.length > 0) {
+        setOverlays((prev) => [...prev, ...added])
+      }
+    } catch (e) {
+      showError(`GPXkit import: ${e instanceof Error ? e.message : e}`)
+    }
+  }, [showError])
+
   const loadFromHash = useCallback(() => {
     const p = new URLSearchParams(location.hash.slice(1))
     const lat = parseFloat(p.get('lat') ?? '')
@@ -536,9 +579,10 @@ export default function App() {
       } else if (hasHash) {
         loadFromHash()
       }
+      consumeGpxkitHandoff()
       restored.current = true
     })()
-  }, [loadFromHash, restoreArea])
+  }, [consumeGpxkitHandoff, loadFromHash, restoreArea])
 
   // Persist the session. Debounced because overlay edits fire on every drag
   // of a marker-size slider, and photos make each write non-trivial.
@@ -584,10 +628,11 @@ export default function App() {
     const onHash = () => {
       if (location.hash.slice(1) === lastHashRef.current) return
       loadFromHash()
+      consumeGpxkitHandoff()
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
-  }, [loadFromHash])
+  }, [consumeGpxkitHandoff, loadFromHash])
 
   // Ask the backend what this build supports. A packaged binary may ship
   // without GDAL, so the GeoTIFF control is feature-detected rather than
@@ -1303,6 +1348,18 @@ export default function App() {
               Note
             </button>
           </div>
+          <a
+            className="tool-link"
+            href={
+              location.pathname.startsWith('/mtnmkr')
+                ? '/demos/gpxkit.html'
+                : 'https://tgeddes.dev/demos/gpxkit.html'
+            }
+            target="_blank"
+            rel="noopener"
+          >
+            Trim or simplify a GPX in GPXkit &rarr;
+          </a>
           {overlays.length === 0 ? (
             <div className="empty">
               Drop GPX, KML/KMZ, photos, or a GeoTIFF anywhere on the page.
