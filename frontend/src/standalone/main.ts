@@ -8,7 +8,7 @@ import {
   distanceKm,
   formatDMS,
   parseLatLon,
-  trackLengthKm,
+  trackStats,
 } from '../geo'
 // Base64-inlined into this bundle and spawned from a blob URL, so the
 // single-file file:// export keeps cast shadows and ambient occlusion
@@ -492,14 +492,17 @@ function bootInner(app: HTMLElement): void {
         if (ov.body) card.appendChild(el('div', 'card-body', ov.body))
         card.appendChild(coordLine(ov.lon, ov.lat))
       } else {
-        const pts = ov.segments.reduce((n, s) => n + s.length, 0)
-        card.appendChild(
-          el(
-            'div',
-            'card-line mono',
-            `${fmtDistKm(trackLengthKm(ov.segments), units)} · ${pts} points`,
-          ),
-        )
+        const stats = trackStats(ov.segments, (lon, lat) => elevAt(lon, lat))
+        const parts = [fmtDistKm(stats.km, units)]
+        if (stats.gainM != null) parts.push(`↑ ${fmtElev(stats.gainM, units)}`)
+        if (stats.lossM != null) parts.push(`↓ ${fmtElev(stats.lossM, units)}`)
+        card.appendChild(el('div', 'card-line mono', parts.join(' · ')))
+        const detail: string[] = []
+        if (stats.minElev != null && stats.maxElev != null) {
+          detail.push(`low ${fmtElev(stats.minElev, units)}`, `high ${fmtElev(stats.maxElev, units)}`)
+        }
+        detail.push(`${stats.points} points`)
+        card.appendChild(el('div', 'card-line mono', detail.join(' · ')))
       }
     } else if (measure) {
       card.appendChild(el('div', 'card-name', 'Measured point'))
@@ -620,7 +623,7 @@ function bootInner(app: HTMLElement): void {
         (err) => {
           hereMsg.textContent = `GPS unavailable (${err.message}).`
         },
-        { enableHighAccuracy: true, timeout: 10000 },
+        { enableHighAccuracy: true, timeout: 30000, maximumAge: 10000 },
       )
     })
   }

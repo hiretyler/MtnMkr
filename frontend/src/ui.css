@@ -704,6 +704,132 @@ input[type='color'] {
   height: 100%;
 }
 
+/* ---- my position (offline GPS) ---- */
+
+.here-btn {
+  position: absolute;
+  top: 78px;
+  right: 12px;
+  z-index: 5;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--paper);
+  border: 1px solid var(--ink);
+  box-shadow: 2px 2px 0 rgba(42, 33, 24, 0.25);
+  font-size: 20px;
+  line-height: 1;
+}
+
+.here-btn:hover:not(:disabled) {
+  background: var(--paper-raised);
+  color: inherit;
+}
+
+.here-btn.has-fix {
+  border-color: #b0413e;
+  color: #b0413e;
+}
+
+.here-btn.watching,
+.here-btn.locating {
+  background: #b0413e;
+  border-color: var(--ink);
+  color: var(--paper-raised);
+}
+
+.here-btn.locating {
+  animation: here-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes here-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.here-panel {
+  position: absolute;
+  top: 78px;
+  right: 64px;
+  z-index: 40;
+  width: min(320px, calc(100% - 80px));
+  background: var(--paper);
+  border: 1px solid var(--ink);
+  box-shadow: 4px 4px 0 rgba(42, 33, 24, 0.25);
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.here-close {
+  position: absolute;
+  top: 0;
+  right: 0;
+  padding: 4px 10px;
+  border: none;
+  background: none;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.here-close:hover:not(:disabled) {
+  background: none;
+  color: var(--danger);
+}
+
+.here-title {
+  font-family: 'Barlow Semi Condensed', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: var(--ink-soft);
+}
+
+.here-stat {
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.here-stat-muted {
+  color: var(--ink-soft);
+}
+
+.here-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.here-manual {
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.here-manual-row {
+  display: flex;
+  gap: 6px;
+}
+
+.here-manual-row input {
+  flex: 1;
+  min-width: 0;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.here-msg {
+  font-size: 11px;
+  color: var(--danger);
+  line-height: 1.4;
+}
+
 .hud {
   position: absolute;
   left: 50%;
@@ -936,6 +1062,13 @@ input[type='color'] {
   .inspector {
     right: 8px;
     left: 8px;
+    width: auto;
+  }
+
+  .here-panel {
+    right: 8px;
+    left: 8px;
+    top: 128px;
     width: auto;
   }
 }

@@ -164,3 +164,28 @@ export function makeSummitTexture(elevLabel: string, name?: string | null): THRE
   tex.colorSpace = THREE.SRGBColorSpace
   return tex
 }
+
+/**
+ * Live user-position beacon in the same survey-marker idiom: survey red with
+ * a crisp white bullseye so it stands apart from blue note pins and brown
+ * photo pins.
+ */
+export function makeUserPositionTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas')
+  canvas.width = W
+  canvas.height = H
+  const ctx = canvas.getContext('2d')!
+  drawBase(ctx, '#B0413E', '#2A2118')
+  ctx.strokeStyle = '#F6F2E8'
+  ctx.lineWidth = 6
+  ctx.beginPath()
+  ctx.arc(CX, HEAD_CY, 22, 0, Math.PI * 2)
+  ctx.stroke()
+  ctx.fillStyle = '#F6F2E8'
+  ctx.beginPath()
+  ctx.arc(CX, HEAD_CY, 9, 0, Math.PI * 2)
+  ctx.fill()
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.colorSpace = THREE.SRGBColorSpace
+  return tex
+}

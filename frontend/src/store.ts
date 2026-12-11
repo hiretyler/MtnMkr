@@ -26,6 +26,7 @@ export interface SavedSession {
     radius_km: number
     size: number
     name: string | null
+    isPeak?: boolean
   } | null
   /**
    * The resolved area metadata, saved so a reload can skip straight to

@@ -16,6 +16,7 @@ import {
   makeNotePinTexture,
   makePhotoPinTexture,
   makeSummitTexture,
+  makeUserPositionTexture,
   PIN_ASPECT,
   SUMMIT_ASPECT,
 } from './pins'
@@ -28,6 +29,12 @@ export interface SummitInfo {
   label: string
   /** Peak name shown above the elevation, when the load was a named peak */
   name?: string | null
+}
+
+export interface UserPositionInfo {
+  lon: number
+  lat: number
+  accuracyM: number | null
 }
 
 export interface ViewerOptions {
@@ -272,6 +279,9 @@ export class Viewer {
   private terrain: THREE.Mesh | null = null
   private material: THREE.MeshStandardMaterial
   private overlayGroup = new THREE.Group()
+  private userPosGroup = new THREE.Group()
+  private userPos: UserPositionInfo | null = null
+  private userPosTexture: THREE.CanvasTexture | null = null
   private pinSprites: THREE.Sprite[] = []
   private lineMaterials: LineMaterial[] = []
   private pinTextures = new Map<string, THREE.CanvasTexture>()
@@ -362,6 +372,8 @@ export class Viewer {
   private camAnim: {
     fromPos: THREE.Vector3
     toPos: THREE.Vector3
+    fromTarget?: THREE.Vector3
+    toTarget?: THREE.Vector3
     start: number
     dur: number
   } | null = null
@@ -394,6 +406,7 @@ export class Viewer {
     this.placeSun()
     this.scene.add(this.sun)
     this.scene.add(this.overlayGroup)
+    this.scene.add(this.userPosGroup)
 
     this.material = new THREE.MeshStandardMaterial({
       color: SHADED_COLOR,
@@ -519,6 +532,7 @@ export class Viewer {
     }
     this.controls.update()
     this.renderOverlays()
+    this.renderUserPosition()
   }
 
   setExaggeration(exag: number): void {
@@ -542,6 +556,7 @@ export class Viewer {
     this.restHandled = false
     this.lastMoveAt = performance.now()
     this.renderOverlays()
+    this.renderUserPosition()
   }
 
   // ---- draped layers ----------------------------------------------------
@@ -1198,6 +1213,104 @@ export class Viewer {
     this.renderOverlays()
   }
 
+  // ---- user position ----------------------------------------------------
+
+  /**
+   * Show (or clear) the ephemeral live GPS / manual position beacon. Kept
+   * apart from trip overlays so it never clutters Trip data or leaks into
+   * saved sessions and exports.
+   */
+  setUserPosition(info: UserPositionInfo | null): void {
+    this.userPos = info
+    this.renderUserPosition()
+  }
+
+  private clearUserPosGroup(): void {
+    for (const child of [...this.userPosGroup.children]) {
+      this.userPosGroup.remove(child)
+      child.traverse((o) => {
+        if (o instanceof THREE.Line || o instanceof THREE.Mesh) {
+          o.geometry?.dispose()
+          if (Array.isArray(o.material)) o.material.forEach((m) => m.dispose())
+          else o.material?.dispose()
+        }
+        if (o instanceof THREE.Sprite) {
+          o.material.dispose()
+        }
+      })
+    }
+  }
+
+  private renderUserPosition(): void {
+    this.clearUserPosGroup()
+    const hf = this.hfInternal
+    if (!hf || !this.userPos) return
+    const sc = hf.sceneFromLonLat(this.userPos.lon, this.userPos.lat)
+    if (!sc) return
+    const [x, z] = sc
+    const size = hf.meta.ground_size_m
+    const pinH = THREE.MathUtils.clamp(size * 0.033, 30, 600)
+
+    this.userPosTexture ??= makeUserPositionTexture()
+    const sprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: this.userPosTexture, sizeAttenuation: true }),
+    )
+    sprite.center.set(0.5, 0.02)
+    sprite.scale.set(pinH * PIN_ASPECT, pinH, 1)
+    sprite.position.set(x, this.elevToY(hf.heightAt(x, z)), z)
+    this.userPosGroup.add(sprite)
+
+    const acc = this.userPos.accuracyM
+    if (acc != null && acc > 2 && acc <= size * 0.25) {
+      const lift = THREE.MathUtils.clamp(1.5 * hf.meta.resolution_m, 1, 10)
+      const segs = 48
+      const pts: number[] = []
+      for (let i = 0; i < segs; i++) {
+        const a = (i / segs) * Math.PI * 2
+        const px = THREE.MathUtils.clamp(x + Math.cos(a) * acc, -hf.half, hf.half)
+        const pz = THREE.MathUtils.clamp(z + Math.sin(a) * acc, -hf.half, hf.half)
+        pts.push(px, this.elevToY(hf.heightAt(px, pz)) + lift, pz)
+      }
+      const geom = new THREE.BufferGeometry()
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3))
+      const mat = new THREE.LineBasicMaterial({
+        color: 0xb0413e,
+        transparent: true,
+        opacity: 0.75,
+      })
+      this.userPosGroup.add(new THREE.LineLoop(geom, mat))
+    }
+  }
+
+  /** Pan the camera smoothly to center on a lon/lat point inside the terrain. */
+  focusLonLat(lon: number, lat: number): boolean {
+    const hf = this.hfInternal
+    if (!hf) return false
+    const sc = hf.sceneFromLonLat(lon, lat)
+    if (!sc) return false
+    const [x, z] = sc
+    const toTarget = new THREE.Vector3(x, this.elevToY(hf.heightAt(x, z)), z)
+    const delta = toTarget.clone().sub(this.controls.target)
+    const toPos = this.camera.position.clone().add(delta)
+    this.northAnim = null
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      this.camAnim = null
+      this.controls.target.copy(toTarget)
+      this.camera.position.copy(toPos)
+      this.controls.update()
+      return true
+    }
+    this.camAnim = {
+      fromPos: this.camera.position.clone(),
+      toPos,
+      fromTarget: this.controls.target.clone(),
+      toTarget,
+      start: performance.now(),
+      dur: 700,
+    }
+    return true
+  }
+
   // ---- overlays ---------------------------------------------------------
 
   setOverlays(overlays: Overlay[], selectedId: string | null): void {
@@ -1442,6 +1555,7 @@ export class Viewer {
 
   private onPointerDown = (e: PointerEvent): void => {
     this.northAnim = null
+    this.camAnim = null
     if (e.button === 0) {
       this.pointerDown = { x: e.clientX, y: e.clientY, button: e.button }
     }
@@ -1492,10 +1606,13 @@ export class Viewer {
 
   private tick = (): void => {
     if (this.camAnim) {
-      const { fromPos, toPos, start, dur } = this.camAnim
+      const { fromPos, toPos, fromTarget, toTarget, start, dur } = this.camAnim
       const t = Math.min((performance.now() - start) / dur, 1)
       const ease = 1 - Math.pow(1 - t, 3)
       this.camera.position.lerpVectors(fromPos, toPos, ease)
+      if (fromTarget && toTarget) {
+        this.controls.target.lerpVectors(fromTarget, toTarget, ease)
+      }
       if (t >= 1) this.camAnim = null
     }
     if (this.northAnim) {
@@ -1545,9 +1662,11 @@ export class Viewer {
     this.canvas.removeEventListener('pointerdown', this.onPointerDown)
     this.canvas.removeEventListener('pointerup', this.onPointerUp)
     this.clearOverlayGroup()
+    this.clearUserPosGroup()
     for (const [, tex] of this.pinTextures) tex.dispose()
     this.pinTextures.clear()
     this.notePinTexture.dispose()
+    this.userPosTexture?.dispose()
     this.summitTexture?.dispose()
     this.terrain?.geometry.dispose()
     this.detailAbort?.abort()

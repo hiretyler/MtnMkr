@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import { textureUrl } from './api'
+import { textureUrl } from './direct/usgs'
 import { buildTerrainGeometry, Heightfield, projectTrackSegment } from './geo'
 import { makeSummitTexture, SUMMIT_ASPECT } from './pins'
 import { downsampleHeightfield } from './standalone/codec'
@@ -49,6 +49,22 @@ function bakeHillshade(hf: Heightfield, exag: number): ImageData {
   return img
 }
 
+async function fetchImageBlob(urls: string[], what: string): Promise<Blob> {
+  const unique = [...new Set(urls.filter(Boolean))]
+  for (const url of unique) {
+    try {
+      const res = await fetch(url)
+      if (!res.ok) continue
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+      if (ct && !ct.startsWith('image/')) continue
+      return await res.blob()
+    } catch {
+      /* offline or network failure - try the next candidate */
+    }
+  }
+  throw new Error(`${what}: fetch failed`)
+}
+
 /**
  * One canvas for the whole model: the draped layer (or a baked hillshade
  * on shaded relief), with GPS tracks drawn on top - Line2 fat lines can't
@@ -59,6 +75,7 @@ async function bakeTexture(
   fullHf: Heightfield,
   overlays: Overlay[],
   activeLayer: BaseLayer,
+  textures: { topo: string; imagery: string } | null,
   customLayers: CustomLayer[],
   exag: number,
 ): Promise<HTMLCanvasElement> {
@@ -81,16 +98,22 @@ async function bakeTexture(
     ctx.imageSmoothingEnabled = true
     ctx.drawImage(tmp, 0, 0, TEXTURE_SIZE, TEXTURE_SIZE)
   } else {
-    const url =
+    const candidates =
       activeLayer === 'topo' || activeLayer === 'imagery'
-        ? textureUrl(hfDs.meta.id, activeLayer, TEXTURE_SIZE)
-        : customLayers.find((c) => `custom:${c.id}` === activeLayer)?.url
-    if (!url) throw new Error('Active layer is not exportable')
-    const res = await fetch(url)
-    if (!res.ok) throw new Error(`Layer texture: fetch failed (${res.status})`)
-    const bitmap = await createImageBitmap(await res.blob())
-    ctx.drawImage(bitmap, 0, 0, TEXTURE_SIZE, TEXTURE_SIZE)
-    bitmap.close()
+        ? [textures?.[activeLayer], textureUrl(fullHf.meta.bbox3857, activeLayer, TEXTURE_SIZE)].filter(
+            (u): u is string => Boolean(u),
+          )
+        : [customLayers.find((c) => `custom:${c.id}` === activeLayer)?.url].filter(
+            (u): u is string => Boolean(u),
+          )
+    if (candidates.length === 0) throw new Error('Active layer is not exportable')
+    const blob = await fetchImageBlob(candidates, 'Layer texture')
+    const bitmap = await createImageBitmap(blob)
+    try {
+      ctx.drawImage(bitmap, 0, 0, TEXTURE_SIZE, TEXTURE_SIZE)
+    } finally {
+      bitmap.close()
+    }
   }
 
   // Tracks: scene xz -> texture pixels (row 0 = north, matching the UV
@@ -134,6 +157,7 @@ export async function exportUsdz(opts: {
   heights: Float32Array
   overlays: Overlay[]
   activeLayer: BaseLayer
+  textures: { topo: string; imagery: string } | null
   customLayers: CustomLayer[]
   exaggeration: number
   summit: SummitInfo | null
@@ -154,6 +178,7 @@ export async function exportUsdz(opts: {
     fullHf,
     opts.overlays,
     opts.activeLayer,
+    opts.textures,
     opts.customLayers,
     exag,
   )

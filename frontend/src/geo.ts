@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import type { AreaMeta } from './types'
+import type { AreaMeta, Overlay } from './types'
 
 const R = 6378137
 
@@ -543,4 +543,89 @@ export function trackLengthKm(segments: [number, number, number | null][][]): nu
     }
   }
   return total / 1000
+}
+
+export interface TrackFrame {
+  lat: number
+  lon: number
+  radiusKm: number
+  spanEWKm: number
+  spanNSKm: number
+  clipped: boolean
+}
+
+function collectOverlayCoords(overlays: Overlay[]): [number, number][] {
+  const pts: [number, number][] = []
+  for (const ov of overlays) {
+    if (ov.kind !== 'track') continue
+    for (const seg of ov.segments) {
+      for (const [lon, lat] of seg) {
+        if (isFinite(lon) && isFinite(lat)) pts.push([lon, lat])
+      }
+    }
+  }
+  if (pts.length > 0) return pts
+  for (const ov of overlays) {
+    if (ov.kind === 'track') continue
+    if (ov.lon != null && ov.lat != null && isFinite(ov.lon) && isFinite(ov.lat)) {
+      pts.push([ov.lon, ov.lat])
+    }
+  }
+  return pts
+}
+
+/**
+ * Compute a centered square terrain frame around the given overlays (tracks
+ * preferred, falling back to placed waypoints). Pads by 25% (minimum 0.5 km),
+ * snaps upward to 0.5 km slider steps, and flags clipping if the route itself
+ * exceeds maxRadiusKm.
+ */
+export function frameOverlays(
+  overlays: Overlay[],
+  maxRadiusKm = 15,
+  minRadiusKm = 1.5,
+): TrackFrame | null {
+  const pts = collectOverlayCoords(overlays)
+  if (pts.length === 0) return null
+  let minLat = Infinity
+  let maxLat = -Infinity
+  let minLon = Infinity
+  let maxLon = -Infinity
+  for (const [lon, lat] of pts) {
+    if (lat < minLat) minLat = lat
+    if (lat > maxLat) maxLat = lat
+    if (lon < minLon) minLon = lon
+    if (lon > maxLon) maxLon = lon
+  }
+  const lat = (minLat + maxLat) / 2
+  const lon = (minLon + maxLon) / 2
+  const cosLat = Math.max(Math.cos((lat * Math.PI) / 180), 0.01)
+  const spanNSKm = (((maxLat - minLat) * Math.PI) / 180) * (R / 1000)
+  const spanEWKm = (((maxLon - minLon) * Math.PI) / 180) * (R / 1000) * cosLat
+  const halfMaxKm = Math.max(spanNSKm, spanEWKm) / 2
+  const padded = Math.max(halfMaxKm * 1.25, halfMaxKm + 0.5)
+  const stepped = Math.max(minRadiusKm, Math.ceil(padded * 2) / 2)
+  return {
+    lat,
+    lon,
+    radiusKm: Math.min(maxRadiusKm, stepped),
+    spanEWKm,
+    spanNSKm,
+    clipped: halfMaxKm > maxRadiusKm,
+  }
+}
+
+/** Count how many overlay points fall inside an area's EPSG:3857 bounding box. */
+export function overlayCoverage(
+  meta: AreaMeta,
+  overlays: Overlay[],
+): { total: number; inside: number } {
+  const pts = collectOverlayCoords(overlays)
+  const [xmin, ymin, xmax, ymax] = meta.bbox3857
+  let inside = 0
+  for (const [lon, lat] of pts) {
+    const [mx, my] = lonLatToMerc(lon, lat)
+    if (mx >= xmin && mx <= xmax && my >= ymin && my <= ymax) inside++
+  }
+  return { total: pts.length, inside }
 }

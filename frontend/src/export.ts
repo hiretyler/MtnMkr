@@ -1,4 +1,4 @@
-import { textureUrl } from './api'
+import { textureUrl } from './direct/usgs'
 import { downsampleHeightfield, encodeHeights } from './standalone/codec'
 import { PAYLOAD_SCRIPT_ID, type PayloadLayer, type StandalonePayload } from './standalone/payload'
 import type { AreaMeta, BaseLayer, CustomLayer, Overlay } from './types'
@@ -36,10 +36,50 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   })
 }
 
-async function fetchDataUrl(url: string, what: string): Promise<string> {
-  const res = await fetch(url)
-  if (!res.ok) throw new Error(`${what}: fetch failed (${res.status})`)
-  return blobToDataUrl(await res.blob())
+/**
+ * Fetch the first candidate image URL that answers with a real image response.
+ * Checks content-type because ArcGIS services report errors as JSON with HTTP 200.
+ */
+async function fetchImageBlob(urls: string[], what: string): Promise<Blob> {
+  const unique = [...new Set(urls.filter(Boolean))]
+  for (const url of unique) {
+    try {
+      const res = await fetch(url)
+      if (!res.ok) continue
+      const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+      if (ct && !ct.startsWith('image/')) continue
+      return await res.blob()
+    } catch {
+      /* offline or network failure - try the next candidate */
+    }
+  }
+  throw new Error(`${what}: fetch failed`)
+}
+
+/**
+ * Convert an image blob to a data URL, downscaling only when it exceeds
+ * maxSize (e.g. 4096px pre-baked R2 textures) so exports stay phone-sized.
+ */
+async function blobToSizedDataUrl(
+  blob: Blob,
+  maxSize: number,
+  mime: 'image/png' | 'image/jpeg',
+): Promise<string> {
+  const bitmap = await createImageBitmap(blob)
+  try {
+    if (bitmap.width <= maxSize && bitmap.height <= maxSize) {
+      return await blobToDataUrl(blob)
+    }
+    const scale = Math.min(maxSize / bitmap.width, maxSize / bitmap.height)
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+    const ctx = canvas.getContext('2d')!
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    return canvas.toDataURL(mime, mime === 'image/jpeg' ? 0.88 : undefined)
+  } finally {
+    bitmap.close()
+  }
 }
 
 function escapeHtmlText(s: string): string {
@@ -72,6 +112,7 @@ export interface StandaloneExportOpts {
   units: Units
   exaggeration: number
   activeLayer: BaseLayer
+  textures: { topo: string; imagery: string } | null
   customLayers: CustomLayer[]
 }
 
@@ -109,25 +150,37 @@ export async function composeStandalone(
   }
 
   // 2. Layers: shaded relief is computed from the heights and always ships;
-  // texture layers embed as data URLs.
+  // texture layers embed as data URLs. Prefer the resolved texture URL
+  // (pre-baked R2 or backend) so offline caches work and pre-baked peaks skip
+  // live USGS rendering, falling back to direct USGS when needed.
   const layers: PayloadLayer[] = [{ id: 'shaded', name: 'Shaded relief', kind: 'shaded' }]
   for (const id of opts.layerIds) {
     if (id === 'topo' || id === 'imagery') {
       const name = id === 'topo' ? 'USGS topo' : 'Satellite (NAIP)'
+      const candidates = [
+        opts.textures?.[id],
+        textureUrl(opts.meta.bbox3857, id, opts.textureSize),
+      ].filter((u): u is string => Boolean(u))
+      const blob = await fetchImageBlob(candidates, name)
       layers.push({
         id,
         name,
         kind: 'texture',
-        dataUrl: await fetchDataUrl(textureUrl(opts.meta.id, id, opts.textureSize), name),
+        dataUrl: await blobToSizedDataUrl(
+          blob,
+          opts.textureSize,
+          id === 'topo' ? 'image/png' : 'image/jpeg',
+        ),
       })
     } else if (id.startsWith('custom:')) {
       const cl = opts.customLayers.find((c) => `custom:${c.id}` === id)
       if (!cl) continue
+      const blob = await fetchImageBlob([cl.url], cl.name)
       layers.push({
         id,
         name: cl.name,
         kind: 'texture',
-        dataUrl: await fetchDataUrl(cl.url, cl.name),
+        dataUrl: await blobToSizedDataUrl(blob, opts.textureSize, 'image/png'),
       })
     }
   }
@@ -167,7 +220,7 @@ export async function composeStandalone(
 
   // 6. Viewer bundle. In dev an unbuilt bundle falls through to the SPA
   // index (HTML), which would silently export a broken page - catch it.
-  const res = await fetch('/standalone-viewer.js')
+  const res = await fetch(`${import.meta.env.BASE_URL}standalone-viewer.js`)
   const bundle = res.ok ? await res.text() : ''
   if (!res.ok || bundle.trimStart().startsWith('<')) {
     throw new Error('Standalone viewer bundle missing - run npm run build:standalone')

@@ -6,7 +6,16 @@ import {
   TEXTURE_EST_BYTES,
   VIEWER_BUNDLE_EST_BYTES,
 } from './export'
-import { compassPoint, formatDMS, trackStats } from './geo'
+import {
+  bearingDeg,
+  compassPoint,
+  distanceKm,
+  formatDMS,
+  frameOverlays,
+  overlayCoverage,
+  parseLatLon,
+  trackStats,
+} from './geo'
 import { exportStandaloneEpub } from './epub'
 import { parseGpx, parseKml, parseKmz, photoFromFile } from './parsers'
 import { exportUsdz } from './usdz'
@@ -54,6 +63,32 @@ type Mode =
   | { type: 'place-note' }
   | { type: 'place-photo'; id: string }
   | { type: 'move'; id: string }
+
+type GpsFix = {
+  lat: number
+  lon: number
+  accuracyM: number | null
+  altitudeM: number | null
+  timestamp: number
+  source: 'gps' | 'manual'
+}
+
+function stripTrackExt(name: string): string {
+  return name.replace(/\.(gpx|kml|kmz)$/i, '').trim() || name
+}
+
+function formatGpsError(err: GeolocationPositionError): string {
+  if (err.code === err.PERMISSION_DENIED) {
+    return 'Location permission denied. Allow location access in browser or iOS Settings while online.'
+  }
+  if (err.code === err.POSITION_UNAVAILABLE) {
+    return 'GPS signal unavailable - move to open sky and try again.'
+  }
+  if (err.code === err.TIMEOUT) {
+    return 'GPS timed out after 30 s. Cold locks without cell signal can take up to a minute - tap Ping GPS again under open sky.'
+  }
+  return `GPS unavailable (${err.message}).`
+}
 
 const TRACK_COLORS = ['#B0413E', '#33638A', '#3F7A44', '#8A5FA0', '#C07A2B', '#2B8A83']
 const SIZES = [
@@ -159,14 +194,33 @@ export default function App() {
   )
   const [radiusKm, setRadiusKm] = useState(4)
   const [size, setSize] = useState(1024)
-  const [center, setCenter] = useState<{ lat: number; lon: number; name: string | null } | null>(
-    null,
-  )
+  const [center, setCenter] = useState<{
+    lat: number
+    lon: number
+    name: string | null
+    isPeak?: boolean
+  } | null>(null)
+
+  const [gpsFix, setGpsFix] = useState<GpsFix | null>(null)
+  const [gpsBusy, setGpsBusy] = useState(false)
+  const [gpsWatching, setGpsWatching] = useState(false)
+  const [gpsOpen, setGpsOpen] = useState(false)
+  const [gpsInput, setGpsInput] = useState('')
+  const [gpsMsg, setGpsMsg] = useState<string | null>(null)
+  const watchIdRef = useRef<number | null>(null)
+  const canGps =
+    typeof navigator !== 'undefined' && 'geolocation' in navigator && window.isSecureContext
 
   const modeRef = useRef(mode)
   modeRef.current = mode
   const overlaysRef = useRef(overlays)
   overlaysRef.current = overlays
+  const metaRef = useRef(meta)
+  metaRef.current = meta
+  const sizeRef = useRef(size)
+  sizeRef.current = size
+  const unitsRef = useRef(units)
+  unitsRef.current = units
   const trackCount = useRef(0)
   const searchWrapRef = useRef<HTMLDivElement>(null)
   const roseRef = useRef<HTMLDivElement>(null)
@@ -306,6 +360,7 @@ export default function App() {
         setPeakIndex(null)
         setLightbox(null)
         setExportDialog(false)
+        setGpsOpen(false)
       }
     }
     window.addEventListener('keydown', onKey)
@@ -362,21 +417,39 @@ export default function App() {
     viewerRef.current?.setTrackPicking(mode.type === 'idle')
   }, [mode])
 
+  // Live user-position beacon on the 3D terrain (kept out of Trip data / exports)
+  useEffect(() => {
+    viewerRef.current?.setUserPosition(
+      gpsFix ? { lon: gpsFix.lon, lat: gpsFix.lat, accuracyM: gpsFix.accuracyM } : null,
+    )
+  }, [gpsFix, meta])
+
+  useEffect(() => {
+    return () => {
+      if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current)
+        watchIdRef.current = null
+      }
+    }
+  }, [])
+
   // Summit benchmark. For a named peak, hill-climb from its coordinates
   // to the local maximum - the peak the user asked for, never a taller
   // neighbor (reaching one would mean descending a saddle first). Raw
-  // coordinate loads mark the area-wide high point instead.
+  // coordinate and GPX-framed loads mark the area-wide high point instead
+  // without attaching a route filename to a random bump.
   useEffect(() => {
     const viewer = viewerRef.current
     const hf = viewer?.hf
     if (!meta || !viewer || !hf) return
-    const hp = center?.name ? hf.summitFrom(center.lon, center.lat) : hf.highPoint()
+    const isPeak = center?.isPeak ?? (center?.name != null)
+    const hp = isPeak && center ? hf.summitFrom(center.lon, center.lat) : hf.highPoint()
     viewer.setSummit({
       lon: hp.lon,
       lat: hp.lat,
       elev: hp.elev,
       label: fmtElev(hp.elev, units),
-      name: center?.name ?? null,
+      name: isPeak ? (center?.name ?? null) : null,
     })
   }, [meta, units, center])
 
@@ -396,22 +469,30 @@ export default function App() {
   // ---- terrain loading --------------------------------------------------
 
   const loadAreaAt = useCallback(
-    async (lat: number, lon: number, name: string | null, r?: number, s?: number) => {
+    async (
+      lat: number,
+      lon: number,
+      name: string | null,
+      r?: number,
+      s?: number,
+      opts?: { isPeak?: boolean; skipPrebake?: boolean },
+    ) => {
       let radius = r ?? radiusKm
       let px = s ?? size
+      const isPeak = opts?.isPeak ?? (name != null)
       // Terrain centre. For a pre-baked summit this becomes the published
       // tile's centre, which for a grouped tile is not the summit itself;
       // `center` stays on the summit the user asked for, so the benchmark
       // hill-climb still starts from the right peak.
       let at = { lat, lon }
-      setCenter({ lat, lon, name })
+      setCenter({ lat, lon, name, isPeak })
       setBusy('Locating terrain...')
       try {
         // A summit covered by the pre-bake opens as its published tile - the
         // predictable-latency path the bake exists for. An explicit radius or
         // grid that differs from the baked one is a deliberate custom build
         // and takes the live path.
-        if (PREBAKE_BASE) {
+        if (PREBAKE_BASE && !opts?.skipPrebake) {
           const baked = await findBaked(PREBAKE_BASE, lat, lon)
           if (
             baked &&
@@ -453,12 +534,16 @@ export default function App() {
    * cache, so this is the path that works with no signal.
    */
   const restoreArea = useCallback(
-    async (m: AreaMeta, name: string | null, at?: { lat: number; lon: number } | null) => {
+    async (
+      m: AreaMeta,
+      name: string | null,
+      at?: { lat: number; lon: number; isPeak?: boolean } | null,
+    ) => {
       // `at` is the summit the session was looking at; on a grouped pre-baked
       // tile that is not the tile's centre, and the benchmark hill-climb has
       // to start from the summit.
       const c = at ?? { lat: m.lat, lon: m.lon }
-      setCenter({ lat: c.lat, lon: c.lon, name })
+      setCenter({ lat: c.lat, lon: c.lon, name, isPeak: at?.isPeak })
       setBusy('Loading cached terrain...')
       try {
         const got = await reloadArea(m, await capsRef.current)
@@ -480,20 +565,41 @@ export default function App() {
     [showError],
   )
 
+  const fitTerrainToOverlays = useCallback(
+    async (targetOverlays: Overlay[], fallbackName?: string) => {
+      const frame = frameOverlays(targetOverlays)
+      if (!frame) return
+      const firstTrack = targetOverlays.find((o) => o.kind === 'track')
+      const rawName = firstTrack?.name ?? fallbackName ?? null
+      const label = rawName ? stripTrackExt(rawName) : null
+      await loadAreaAt(frame.lat, frame.lon, label, frame.radiusKm, sizeRef.current, {
+        isPeak: false,
+        skipPrebake: true,
+      })
+      if (frame.clipped) {
+        const u = unitsRef.current
+        setError(
+          `Route spans ${fmtDistKm(frame.spanEWKm, u)} x ${fmtDistKm(frame.spanNSKm, u)} - exceeds the ${fmtDistKm(30, u)} tile limit, so outer ends are clipped. Trim a section in GPXkit to see full detail.`,
+        )
+      }
+    },
+    [loadAreaAt],
+  )
+
   const didInit = useRef(false)
   const lastHashRef = useRef('')
   // Suppresses the persistence write until the restore pass has run, so an
   // empty initial state cannot clobber a saved session before it loads.
   const restored = useRef(false)
-  const consumeGpxkitHandoff = useCallback(() => {
+  const consumeGpxkitHandoff = useCallback((): Overlay[] => {
     const p = new URLSearchParams(location.hash.slice(1))
-    if (p.get('import') !== 'gpxkit') return
+    if (p.get('import') !== 'gpxkit') return []
     try {
       const raw = localStorage.getItem('gpxkit:handoff')
-      if (!raw) return
+      if (!raw) return []
       localStorage.removeItem('gpxkit:handoff')
       const payload = JSON.parse(raw) as { name?: string; gpx?: string; ts?: number }
-      if (!payload?.gpx || (payload.ts && Date.now() - payload.ts > 10 * 60 * 1000)) return
+      if (!payload?.gpx || (payload.ts && Date.now() - payload.ts > 10 * 60 * 1000)) return []
       const fileName = payload.name || 'gpxkit.gpx'
       const parsed = parseGpx(payload.gpx)
       const added: Overlay[] = []
@@ -522,9 +628,13 @@ export default function App() {
       }
       if (added.length > 0) {
         setOverlays((prev) => [...prev, ...added])
+        const firstTrack = added.find((o) => o.kind === 'track')
+        if (firstTrack) setSelectedId(firstTrack.id)
       }
+      return added
     } catch (e) {
       showError(`GPXkit import: ${e instanceof Error ? e.message : e}`)
+      return []
     }
   }, [showError])
 
@@ -540,9 +650,10 @@ export default function App() {
     void loadAreaAt(lat, lon, p.get('name'), r, s)
   }, [loadAreaAt])
 
-  // Boot: restore the saved session, then let the URL hash win on the area if
-  // it names one. Overlays are restored either way - tracks and photos belong
-  // to the trip, not to whichever peak the link happened to point at.
+  // Boot: restore the saved session, then let the URL hash (or a GPXkit
+  // handoff without explicit coordinates) win on the area. Overlays are
+  // restored either way - tracks and photos belong to the trip, not to
+  // whichever peak the link happened to point at.
   useEffect(() => {
     if (didInit.current) return
     didInit.current = true
@@ -557,6 +668,7 @@ export default function App() {
       const hashLat = parseFloat(p.get('lat') ?? '')
       const hashLon = parseFloat(p.get('lon') ?? '')
       const hasHash = isFinite(hashLat) && isFinite(hashLon)
+      const gpxkitAdded = consumeGpxkitHandoff()
       // The saved meta is reusable when the hash points at the same area (or
       // there is no hash at all) - that is the case that has to work offline.
       // The hash (like the saved area) names the summit the user was looking
@@ -572,17 +684,18 @@ export default function App() {
             saved.meta.radius_km === (parseFloat(p.get('r') ?? '') || 4) &&
             saved.meta.size === (parseInt(p.get('s') ?? '') || 1024)))
 
-      if (saved?.meta && sameArea) {
+      if (!hasHash && gpxkitAdded.length > 0) {
+        await fitTerrainToOverlays(gpxkitAdded)
+      } else if (saved?.meta && sameArea) {
         setRadiusKm(saved.meta.radius_km)
         setSize(saved.meta.size)
         await restoreArea(saved.meta, saved.area?.name ?? p.get('name'), saved.area)
       } else if (hasHash) {
         loadFromHash()
       }
-      consumeGpxkitHandoff()
       restored.current = true
     })()
-  }, [consumeGpxkitHandoff, loadFromHash, restoreArea])
+  }, [consumeGpxkitHandoff, fitTerrainToOverlays, loadFromHash, restoreArea])
 
   // Persist the session. Debounced because overlay edits fire on every drag
   // of a marker-size slider, and photos make each write non-trivial.
@@ -597,6 +710,7 @@ export default function App() {
               radius_km: meta?.radius_km ?? radiusKm,
               size: meta?.size ?? size,
               name: center.name,
+              isPeak: center.isPeak,
             }
           : null,
         meta,
@@ -627,12 +741,19 @@ export default function App() {
   useEffect(() => {
     const onHash = () => {
       if (location.hash.slice(1) === lastHashRef.current) return
-      loadFromHash()
-      consumeGpxkitHandoff()
+      const p = new URLSearchParams(location.hash.slice(1))
+      const hasHash =
+        isFinite(parseFloat(p.get('lat') ?? '')) && isFinite(parseFloat(p.get('lon') ?? ''))
+      const gpxkitAdded = consumeGpxkitHandoff()
+      if (hasHash) {
+        loadFromHash()
+      } else if (gpxkitAdded.length > 0) {
+        void fitTerrainToOverlays(gpxkitAdded)
+      }
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
-  }, [consumeGpxkitHandoff, loadFromHash])
+  }, [consumeGpxkitHandoff, fitTerrainToOverlays, loadFromHash])
 
   // Ask the backend what this build supports. A packaged binary may ship
   // without GDAL, so the GeoTIFF control is feature-detected rather than
@@ -648,7 +769,10 @@ export default function App() {
     // Direct "lat, lon" entry
     const m = query.match(/^(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)$/)
     if (m) {
-      void loadAreaAt(parseFloat(m[1]), parseFloat(m[2]), null)
+      void loadAreaAt(parseFloat(m[1]), parseFloat(m[2]), null, undefined, undefined, {
+        isPeak: false,
+        skipPrebake: true,
+      })
       return
     }
     setPeakIndex(null)
@@ -674,6 +798,7 @@ export default function App() {
   // ---- data imports -----------------------------------------------------
 
   const addTrackFiles = async (files: FileList | File[]) => {
+    const allAdded: Overlay[] = []
     for (const file of Array.from(files)) {
       try {
         const lower = file.name.toLowerCase()
@@ -709,10 +834,25 @@ export default function App() {
         if (added.length === 0) {
           setError(`${file.name}: no tracks or waypoints found`)
         } else {
-          setOverlays((prev) => [...prev, ...added])
+          allAdded.push(...added)
         }
       } catch (e) {
         showError(`${file.name}: ${e instanceof Error ? e.message : e}`)
+      }
+    }
+    if (allAdded.length === 0) return
+    setOverlays((prev) => [...prev, ...allAdded])
+    const firstTrack = allAdded.find((o) => o.kind === 'track')
+    if (firstTrack) setSelectedId(firstTrack.id)
+    const curMeta = metaRef.current
+    if (!curMeta) {
+      void fitTerrainToOverlays(allAdded)
+    } else {
+      const cov = overlayCoverage(curMeta, allAdded)
+      if (cov.total > 0 && cov.inside === 0) {
+        void fitTerrainToOverlays(allAdded)
+      } else if (cov.total > 0 && cov.inside < cov.total) {
+        setError('Track extends past this area - click "Fit terrain to track" in the track card to reframe.')
       }
     }
   }
@@ -858,6 +998,7 @@ export default function App() {
         units,
         exaggeration: exag,
         activeLayer: layer,
+        textures,
         customLayers,
       }
       if (exportFormat === 'epub') await exportStandaloneEpub(exportOpts)
@@ -881,6 +1022,7 @@ export default function App() {
         heights: hfNow.data,
         overlays,
         activeLayer: layer,
+        textures,
         customLayers,
         exaggeration: exag,
         summit: viewer.summitInfo,
@@ -889,6 +1031,108 @@ export default function App() {
       showError(e)
     } finally {
       setBusy(null)
+    }
+  }
+
+  // ---- my position (offline GPS + manual fallback) ----------------------
+
+  const stopWatchGps = useCallback(() => {
+    if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(watchIdRef.current)
+      watchIdRef.current = null
+    }
+    setGpsWatching(false)
+  }, [])
+
+  const applyGeoPosition = useCallback((pos: GeolocationPosition) => {
+    setGpsBusy(false)
+    setGpsMsg(null)
+    setGpsFix({
+      lat: pos.coords.latitude,
+      lon: pos.coords.longitude,
+      accuracyM: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
+      altitudeM:
+        pos.coords.altitude != null && Number.isFinite(pos.coords.altitude)
+          ? pos.coords.altitude
+          : null,
+      timestamp: pos.timestamp || Date.now(),
+      source: 'gps',
+    })
+  }, [])
+
+  const pingGps = useCallback(() => {
+    if (!canGps) {
+      setGpsMsg('Browser GPS needs an HTTPS connection - paste coordinates below instead.')
+      return
+    }
+    setGpsBusy(true)
+    setGpsMsg(null)
+    navigator.geolocation.getCurrentPosition(
+      applyGeoPosition,
+      (err) => {
+        setGpsBusy(false)
+        setGpsMsg(formatGpsError(err))
+      },
+      { enableHighAccuracy: true, timeout: 30000, maximumAge: 10000 },
+    )
+  }, [applyGeoPosition, canGps])
+
+  const toggleWatchGps = useCallback(() => {
+    if (watchIdRef.current !== null) {
+      stopWatchGps()
+      return
+    }
+    if (!canGps) {
+      setGpsMsg('Browser GPS needs an HTTPS connection - paste coordinates below instead.')
+      return
+    }
+    setGpsBusy(true)
+    setGpsMsg(null)
+    setGpsWatching(true)
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      applyGeoPosition,
+      (err) => {
+        setGpsBusy(false)
+        setGpsMsg(formatGpsError(err))
+        if (err.code === err.PERMISSION_DENIED) stopWatchGps()
+      },
+      { enableHighAccuracy: true, timeout: 30000, maximumAge: 5000 },
+    )
+  }, [applyGeoPosition, canGps, stopWatchGps])
+
+  const commitManualHere = useCallback(() => {
+    const parsed = parseLatLon(gpsInput)
+    if (!parsed) {
+      setGpsMsg('Could not read that. Try "40.2548, -105.6162" or DMS.')
+      return
+    }
+    stopWatchGps()
+    setGpsBusy(false)
+    setGpsMsg(null)
+    setGpsFix({
+      lat: parsed.lat,
+      lon: parsed.lon,
+      accuracyM: null,
+      altitudeM: null,
+      timestamp: Date.now(),
+      source: 'manual',
+    })
+  }, [gpsInput, stopWatchGps])
+
+  const clearGps = useCallback(() => {
+    stopWatchGps()
+    setGpsBusy(false)
+    setGpsFix(null)
+    setGpsMsg(null)
+    setGpsInput('')
+  }, [stopWatchGps])
+
+  const onHereToggle = () => {
+    if (!gpsOpen) {
+      setGpsOpen(true)
+      if (canGps && !gpsFix && !gpsBusy) pingGps()
+    } else {
+      setGpsOpen(false)
     }
   }
 
@@ -996,7 +1240,20 @@ export default function App() {
         ? 'Click the terrain to set the location. Esc cancels.'
         : meta
           ? 'Drag to pan · right-drag to rotate · scroll to zoom'
-          : 'Search for a peak to build its terrain'
+          : 'Search for a peak or drop a GPX/KML to build terrain'
+
+  const gpsInBounds =
+    gpsFix != null && hf != null && hf.sceneFromLonLat(gpsFix.lon, gpsFix.lat) != null
+  const gpsDemElev = gpsFix ? elevOf(gpsFix.lon, gpsFix.lat) : null
+  const gpsRefTarget = viewerRef.current?.summitInfo ?? (center ? { lon: center.lon, lat: center.lat, name: center.name } : null)
+  const gpsDistKm =
+    gpsFix && gpsRefTarget
+      ? distanceKm(gpsFix.lon, gpsFix.lat, gpsRefTarget.lon, gpsRefTarget.lat)
+      : null
+  const gpsBearing =
+    gpsFix && gpsRefTarget
+      ? compassPoint(bearingDeg(gpsFix.lon, gpsFix.lat, gpsRefTarget.lon, gpsRefTarget.lat))
+      : null
 
   const trackInput = useRef<HTMLInputElement>(null)
   const photoInput = useRef<HTMLInputElement>(null)
@@ -1334,7 +1591,7 @@ export default function App() {
         <section>
           <h2>Trip data</h2>
           <div className="btn-row">
-            <button disabled={!meta} onClick={() => trackInput.current?.click()}>
+            <button onClick={() => trackInput.current?.click()}>
               Tracks
             </button>
             <button disabled={!meta} onClick={() => photoInput.current?.click()}>
@@ -1455,6 +1712,8 @@ export default function App() {
             notes are saved as you go - so a reload with no signal still works.
             On iPhone, use Share &rarr; Add to Home Screen: Safari wipes cached
             data after 7 days without a visit, and home-screen apps are exempt.
+            Tap ◎ once while online to grant location permission - your phone's
+            GPS chip still works offline with no cell signal.
           </p>
           <div className="offline-stat mono">
             {storage?.usageBytes != null
@@ -1566,6 +1825,126 @@ export default function App() {
             </svg>
           </div>
         </button>
+        <button
+          className={
+            gpsBusy
+              ? 'here-btn locating'
+              : gpsWatching
+                ? 'here-btn watching'
+                : gpsFix
+                  ? 'here-btn has-fix'
+                  : 'here-btn'
+          }
+          title="My position (GPS)"
+          aria-label="My position"
+          aria-expanded={gpsOpen}
+          onClick={onHereToggle}
+        >
+          ◎
+        </button>
+        {gpsOpen && (
+          <div className="here-panel" role="dialog" aria-label="My position">
+            <button
+              className="here-close"
+              aria-label="Close position panel"
+              onClick={() => setGpsOpen(false)}
+            >
+              ×
+            </button>
+            <div className="here-title">My position</div>
+            {gpsFix ? (
+              <div className="here-stat mono">
+                <div>{formatDMS(gpsFix.lat, gpsFix.lon)}</div>
+                <div>
+                  {gpsDemElev != null
+                    ? `${fmtElev(gpsDemElev, units)} (DEM)`
+                    : gpsFix.altitudeM != null
+                      ? `${fmtElev(gpsFix.altitudeM, units)} (GPS)`
+                      : 'Elevation unavailable'}
+                  {gpsFix.accuracyM != null && ` · ±${fmtElev(gpsFix.accuracyM, units)}`}
+                  {' · '}
+                  {gpsFix.source === 'gps'
+                    ? `GPS ${new Date(gpsFix.timestamp).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}`
+                    : 'Manual'}
+                </div>
+                {gpsDistKm != null && gpsBearing != null && gpsDistKm > 0.02 && (
+                  <div className="here-stat-muted">
+                    {fmtDistKm(gpsDistKm, units)} {gpsBearing} to{' '}
+                    {gpsRefTarget?.name ?? 'high point'}
+                  </div>
+                )}
+                {meta ? (
+                  !gpsInBounds && <div className="here-stat-muted">Outside this map</div>
+                ) : (
+                  <div className="here-stat-muted">No terrain loaded</div>
+                )}
+              </div>
+            ) : (
+              <div className="here-stat here-stat-muted">
+                {gpsBusy
+                  ? 'Waiting for satellite fix (up to 30 s offline)...'
+                  : 'Ping your GPS chip or paste coordinates to mark where you are.'}
+              </div>
+            )}
+            <div className="here-actions">
+              {canGps && (
+                <>
+                  <button className="primary" disabled={gpsBusy} onClick={pingGps}>
+                    {gpsBusy ? 'Locating...' : 'Ping GPS'}
+                  </button>
+                  <button
+                    className={gpsWatching ? 'active' : ''}
+                    onClick={toggleWatchGps}
+                    title="Keep updating position while this screen stays awake"
+                  >
+                    {gpsWatching ? 'Stop live' : 'Live'}
+                  </button>
+                </>
+              )}
+              {gpsFix && gpsInBounds && (
+                <button
+                  onClick={() => {
+                    viewerRef.current?.focusLonLat(gpsFix.lon, gpsFix.lat)
+                  }}
+                >
+                  Center
+                </button>
+              )}
+              {gpsFix && !gpsInBounds && !offline && (
+                <button
+                  onClick={() => {
+                    void loadAreaAt(gpsFix.lat, gpsFix.lon, null, undefined, undefined, {
+                      isPeak: false,
+                      skipPrebake: true,
+                    })
+                  }}
+                >
+                  Build terrain here
+                </button>
+              )}
+              {gpsFix && <button onClick={clearGps}>Clear</button>}
+            </div>
+            <div className="here-manual">
+              <div className="here-manual-row">
+                <input
+                  type="text"
+                  value={gpsInput}
+                  onChange={(e) => setGpsInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitManualHere()
+                  }}
+                  placeholder="40.2548, -105.6162"
+                  aria-label="Manual coordinates"
+                />
+                <button onClick={commitManualHere}>Place</button>
+              </div>
+            </div>
+            {gpsMsg && <div className="here-msg mono">{gpsMsg}</div>}
+          </div>
+        )}
         <div className="hud mono">{hint}</div>
         {busy && (
           <div className="busy" role="status">
@@ -1687,6 +2066,11 @@ export default function App() {
                     onChange={(e) => updateOverlay(selected.id, { color: e.target.value })}
                   />
                 </label>
+                <div className="btn-row">
+                  <button onClick={() => void fitTerrainToOverlays([selected], selected.name)}>
+                    Fit terrain to track
+                  </button>
+                </div>
               </>
             )}
           </div>
