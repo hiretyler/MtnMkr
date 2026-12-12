@@ -11,7 +11,7 @@
  * and a single trip can run past localStorage's ~5 MB ceiling.
  */
 
-import type { AreaMeta, BaseLayer, Overlay } from './types'
+import type { AreaMeta, BaseLayer, LandmarkKind, Overlay } from './types'
 import type { Units } from './units'
 
 const DB_NAME = 'mtnmkr'
@@ -27,6 +27,7 @@ export interface SavedSession {
     size: number
     name: string | null
     isPeak?: boolean
+    primaryKind?: LandmarkKind | null
   } | null
   /**
    * The resolved area metadata, saved so a reload can skip straight to

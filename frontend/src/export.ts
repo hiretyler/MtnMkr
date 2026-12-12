@@ -1,7 +1,7 @@
 import { textureUrl } from './direct/usgs'
 import { downsampleHeightfield, encodeHeights } from './standalone/codec'
 import { PAYLOAD_SCRIPT_ID, type PayloadLayer, type StandalonePayload } from './standalone/payload'
-import type { AreaMeta, BaseLayer, CustomLayer, Overlay } from './types'
+import type { AreaMeta, BaseLayer, CustomLayer, LabelVisibility, Landmark, Overlay } from './types'
 import type { Units } from './units'
 
 // ---- size estimates (for the export dialog) -----------------------------
@@ -104,6 +104,8 @@ export interface StandaloneExportOpts {
   center: { lat: number; lon: number; name: string | null }
   heights: Float32Array
   overlays: Overlay[]
+  landmarks: Landmark[]
+  labels: LabelVisibility
   /** subset of 'topo' | 'imagery' | 'custom:<id>' to embed */
   layerIds: string[]
   /** e.g. 1024 phone-friendly, or meta.width for full detail */
@@ -215,12 +217,20 @@ export async function composeStandalone(
     initialLayer,
     exaggeration: opts.exaggeration,
     overlays,
+    landmarks: opts.landmarks,
+    labels: opts.labels,
     attribution: credit.join(' · '),
   }
 
-  // 6. Viewer bundle. In dev an unbuilt bundle falls through to the SPA
-  // index (HTML), which would silently export a broken page - catch it.
-  const res = await fetch(`${import.meta.env.BASE_URL}standalone-viewer.js`)
+  // 6. Viewer bundle. Versioned with a content hash so the service worker's
+  // stable data cache serves the matching runtime after an app deploy. In dev
+  // an unbuilt bundle falls through to the SPA index (HTML), which would
+  // silently export a broken page - catch it.
+  const rev =
+    typeof __STANDALONE_VIEWER_REV__ === 'string' && __STANDALONE_VIEWER_REV__
+      ? `?v=${__STANDALONE_VIEWER_REV__}`
+      : ''
+  const res = await fetch(`${import.meta.env.BASE_URL}standalone-viewer.js${rev}`)
   const bundle = res.ok ? await res.text() : ''
   if (!res.ok || bundle.trimStart().startsWith('<')) {
     throw new Error('Standalone viewer bundle missing - run npm run build:standalone')

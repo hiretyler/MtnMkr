@@ -7,13 +7,14 @@
       html, body { margin: 0; height: 100%; background: #ded8ca; }
       #wrap { display: flex; flex-direction: column; height: 100%; }
       #bar { font: 13px ui-monospace, monospace; padding: 8px 12px; background: #f4f1ea; }
-      canvas { flex: 1; display: block; width: 100%; }
+      #stage { position: relative; flex: 1; min-height: 0; }
+      canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
     </style>
   </head>
   <body>
     <div id="wrap">
       <div id="bar">building...</div>
-      <canvas id="c"></canvas>
+      <div id="stage"><canvas id="c"></canvas></div>
     </div>
     <script type="module">
       import { buildArea, textureUrl } from './src/direct/usgs.ts'
@@ -39,13 +40,21 @@
       viewer.setExaggeration(1)
 
       const hp = viewer.hf.summitFrom(peak.lon, peak.lat)
-      viewer.setSummit({
-        lon: hp.lon,
-        lat: hp.lat,
-        elev: hp.elev,
-        label: `${Math.round(hp.elev * 3.28084).toLocaleString()} ft`,
-        name: peak.name.split(',')[0],
-      })
+      viewer.setLandmarks(
+        [
+          {
+            id: 'primary',
+            name: peak.name.split(',')[0],
+            kind: 'summit',
+            lon: hp.lon,
+            lat: hp.lat,
+            elev: hp.elev,
+            primary: true,
+            priority: 1_000_000,
+          },
+        ],
+        (m) => `${Math.round(m * 3.28084).toLocaleString()} ft`,
+      )
 
       await viewer.setTextureUrl(textureUrl(bbox, 'topo', 2048))
 

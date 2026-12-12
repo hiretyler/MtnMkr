@@ -10,12 +10,13 @@ import {
   parseLatLon,
   trackStats,
 } from '../geo'
+import { selectGpsRefTarget } from '../landmarks'
 // Base64-inlined into this bundle and spawned from a blob URL, so the
 // single-file file:// export keeps cast shadows and ambient occlusion
 // without a second file to load. Where blob workers are refused (some
 // XHTML/webview hosts), the viewer falls back to the synchronous bake.
 import LightingWorker from '../lighting-worker?worker&inline'
-import type { NoteOverlay, Overlay } from '../types'
+import type { Landmark, NoteOverlay, Overlay } from '../types'
 import { contourChoices, fmtDistKm, fmtElev, fmtRes, nearestContour, type Units } from '../units'
 import { Viewer } from '../viewer'
 import { decodeHeights } from './codec'
@@ -140,6 +141,19 @@ function bootInner(app: HTMLElement): void {
             <span>Contours</span>
             <select class="contours" aria-label="Contour interval"></select>
           </label>
+          <div class="shade-row shade-labels-row" hidden="">
+            <span>Labels</span>
+            <div class="shade-checks">
+              <label class="shade-check">
+                <input class="lbl-peaks" type="checkbox" />
+                <span>Peaks</span>
+              </label>
+              <label class="shade-check">
+                <input class="lbl-passes" type="checkbox" />
+                <span>Passes</span>
+              </label>
+            </div>
+          </div>
         </div>
         <div class="here-panel" hidden="">
           <button class="here-close" aria-label="Close">×</button>
@@ -265,22 +279,37 @@ function bootInner(app: HTMLElement): void {
   viewer.setExaggeration(payload.exaggeration)
   viewer.setOverlays(overlays, null)
 
-  // Summit benchmark: a named peak hill-climbs to its own top, a raw
-  // coordinate export marks the area-wide high point
+  // Projected landmarks: new exports embed resolved summits & passes; legacy
+  // v1 exports fall back to a single summit or area high-point marker.
   const hf = viewer.hf!
-  const hp = payload.center.name
-    ? hf.summitFrom(payload.center.lon, payload.center.lat)
-    : hf.highPoint()
-  function renderSummit(): void {
-    viewer.setSummit({
-      lon: hp.lon,
-      lat: hp.lat,
-      elev: hp.elev,
-      label: fmtElev(hp.elev, units),
-      name: payload.center.name ?? null,
-    })
+  const landmarks: Landmark[] =
+    payload.landmarks != null
+      ? payload.landmarks
+      : (() => {
+          const isNamed = payload.center.name != null
+          const hp = isNamed
+            ? hf.summitFrom(payload.center.lon, payload.center.lat)
+            : hf.highPoint()
+          return [
+            {
+              id: `legacy:${payload.center.name ?? 'high'}`,
+              name: payload.center.name ?? '',
+              kind: 'summit' as const,
+              lon: hp.lon,
+              lat: hp.lat,
+              elev: hp.elev,
+              primary: isNamed,
+              priority: 1_000_000,
+            },
+          ]
+        })()
+  let showPeaks = payload.labels?.peaks ?? true
+  let showPasses = payload.labels?.passes ?? true
+  function renderLandmarks(): void {
+    viewer.setLabelVisibility({ peaks: showPeaks, passes: showPasses })
+    viewer.setLandmarks(landmarks, (m) => fmtElev(m, units))
   }
-  renderSummit()
+  renderLandmarks()
 
   // ---- layers -----------------------------------------------------------
 
@@ -335,6 +364,25 @@ function bootInner(app: HTMLElement): void {
   const aoInput = $('.ao') as HTMLInputElement
   const slopeInput = $('.slope') as HTMLInputElement
   const contourSelect = $('.contours') as HTMLSelectElement
+  const labelsRow = $('.shade-labels-row')
+  const peaksCheck = $('.lbl-peaks') as HTMLInputElement
+  const passesCheck = $('.lbl-passes') as HTMLInputElement
+
+  if (landmarks.length > 0) {
+    labelsRow.hidden = false
+    peaksCheck.checked = showPeaks
+    passesCheck.checked = showPasses
+    peaksCheck.addEventListener('change', () => {
+      showPeaks = peaksCheck.checked
+      viewer.setLabelVisibility({ peaks: showPeaks, passes: showPasses })
+      renderCard()
+    })
+    passesCheck.addEventListener('change', () => {
+      showPasses = passesCheck.checked
+      viewer.setLabelVisibility({ peaks: showPeaks, passes: showPasses })
+      renderCard()
+    })
+  }
 
   let sunAz = 135
   let sunAlt = 45
@@ -432,7 +480,7 @@ function bootInner(app: HTMLElement): void {
         renderContourOptions()
         applyShading()
         renderTopMeta()
-        renderSummit()
+        renderLandmarks()
         renderCard()
       })
       wrap.appendChild(b)
@@ -467,17 +515,21 @@ function bootInner(app: HTMLElement): void {
       card.appendChild(el('div', 'card-name', ov.name))
       if (ov.id === HERE_ID && ov.kind === 'note') {
         card.appendChild(coordLine(ov.lon, ov.lat))
-        // Derived here rather than stored, so the units toggle updates it
-        const d = distanceKm(ov.lon, ov.lat, hp.lon, hp.lat)
-        if (d > 0.02) {
-          const b = compassPoint(bearingDeg(ov.lon, ov.lat, hp.lon, hp.lat))
-          card.appendChild(
-            el(
-              'div',
-              'card-line mono',
-              `${fmtDistKm(d, units)} ${b} to ${payload.center.name ?? 'summit'}`,
-            ),
-          )
+        // Derived here rather than stored, so unit and class toggles update it
+        const target = selectGpsRefTarget(
+          landmarks,
+          { peaks: showPeaks, passes: showPasses },
+          { lon: ov.lon, lat: ov.lat },
+          { lon: payload.area.lon, lat: payload.area.lat },
+        )
+        if (target) {
+          const d = distanceKm(ov.lon, ov.lat, target.lon, target.lat)
+          if (d > 0.02) {
+            const b = compassPoint(bearingDeg(ov.lon, ov.lat, target.lon, target.lat))
+            card.appendChild(
+              el('div', 'card-line mono', `${fmtDistKm(d, units)} ${b} to ${target.name}`),
+            )
+          }
         }
         card.appendChild(unitsToggle())
       } else if (ov.kind === 'photo') {

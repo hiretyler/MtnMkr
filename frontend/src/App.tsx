@@ -12,11 +12,21 @@ import {
   distanceKm,
   formatDMS,
   frameOverlays,
+  type Heightfield,
   overlayCoverage,
   parseLatLon,
   trackStats,
 } from './geo'
 import { exportStandaloneEpub } from './epub'
+import {
+  boundsOfArea,
+  encodeAreaHash,
+  parseAreaHash,
+  resolveLandmarks,
+  resolvePrimaryKind,
+  searchTypeToPrimaryKind,
+  selectGpsRefTarget,
+} from './landmarks'
 import { parseGpx, parseKml, parseKmz, photoFromFile } from './parsers'
 import { exportUsdz } from './usdz'
 import { peaksOf, type PeakClass } from './peaks'
@@ -31,8 +41,12 @@ import {
 import { loadArea, reloadArea, PREBAKE_BASE, type TerrainSource } from './direct/source'
 import { findBaked } from './direct/prebake'
 import { textureUrl as usgsTextureUrl } from './direct/usgs'
-import { search as gazetteerSearch } from './direct/gazetteer'
-import { applyUpdate, clearCachedTerrain, onUpdateReady } from './sw-client'
+import {
+  featuresInBounds,
+  search as gazetteerSearch,
+  type GazetteerFeature,
+} from './direct/gazetteer'
+import { applyUpdate, clearCachedTerrain, onUpdateReady, warmAsset } from './sw-client'
 import {
   CONTOUR_METERS,
   contourChoices,
@@ -49,6 +63,7 @@ import type {
   BaseLayer,
   Capabilities,
   CustomLayer,
+  LandmarkKind,
   NoteOverlay,
   Overlay,
   PhotoOverlay,
@@ -189,16 +204,31 @@ export default function App() {
     const v = parseInt(localStorage.getItem('mtnmkr-sun-alt') ?? '', 10)
     return Number.isFinite(v) ? Math.min(85, Math.max(5, v)) : 45
   })
+  const [showPeaks, setShowPeaks] = useState<boolean>(
+    () => localStorage.getItem('mtnmkr-labels-peaks') !== '0',
+  )
+  const [showPasses, setShowPasses] = useState<boolean>(
+    () => localStorage.getItem('mtnmkr-labels-passes') !== '0',
+  )
   const [panelOpen, setPanelOpen] = useState(
     () => localStorage.getItem('mtnmkr-panel') !== 'closed',
   )
   const [radiusKm, setRadiusKm] = useState(4)
   const [size, setSize] = useState(1024)
+  const [activeHf, setActiveHf] = useState<Heightfield | null>(null)
+  const [tileFeaturesState, setTileFeaturesState] = useState<{
+    hf: Heightfield
+    features: GazetteerFeature[]
+  } | null>(null)
+  const [gazetteerRetry, setGazetteerRetry] = useState(0)
+  const gazetteerFailedRef = useRef(false)
+  const areaReqRef = useRef(0)
   const [center, setCenter] = useState<{
     lat: number
     lon: number
     name: string | null
-    isPeak?: boolean
+    isPeak: boolean
+    primaryKind: LandmarkKind | null
   } | null>(null)
 
   const [gpsFix, setGpsFix] = useState<GpsFix | null>(null)
@@ -217,6 +247,8 @@ export default function App() {
   overlaysRef.current = overlays
   const metaRef = useRef(meta)
   metaRef.current = meta
+  const centerRef = useRef(center)
+  centerRef.current = center
   const sizeRef = useRef(size)
   sizeRef.current = size
   const unitsRef = useRef(units)
@@ -433,25 +465,47 @@ export default function App() {
     }
   }, [])
 
-  // Summit benchmark. For a named peak, hill-climb from its coordinates
-  // to the local maximum - the peak the user asked for, never a taller
-  // neighbor (reaching one would mean descending a saddle first). Raw
-  // coordinate and GPX-framed loads mark the area-wide high point instead
-  // without attaching a route filename to a random bump.
   useEffect(() => {
-    const viewer = viewerRef.current
-    const hf = viewer?.hf
-    if (!meta || !viewer || !hf) return
-    const isPeak = center?.isPeak ?? (center?.name != null)
-    const hp = isPeak && center ? hf.summitFrom(center.lon, center.lat) : hf.highPoint()
-    viewer.setSummit({
-      lon: hp.lon,
-      lat: hp.lat,
-      elev: hp.elev,
-      label: fmtElev(hp.elev, units),
-      name: isPeak ? (center?.name ?? null) : null,
-    })
-  }, [meta, units, center])
+    viewerRef.current?.setLabelVisibility({ peaks: showPeaks, passes: showPasses })
+    localStorage.setItem('mtnmkr-labels-peaks', showPeaks ? '1' : '0')
+    localStorage.setItem('mtnmkr-labels-passes', showPasses ? '1' : '0')
+  }, [showPeaks, showPasses])
+
+  // Query GNIS summits & passes for the committed heightfield. Keyed to the
+  // active Heightfield instance so stale completions are dropped and terrain
+  // stays usable even if the gazetteer fails offline.
+  useEffect(() => {
+    if (!activeHf) return
+    let cancelled = false
+    const bounds = boundsOfArea(activeHf.meta)
+    featuresInBounds(bounds, GAZETTEER_URL)
+      .then((features) => {
+        if (cancelled) return
+        gazetteerFailedRef.current = false
+        setTileFeaturesState({ hf: activeHf, features })
+        warmAsset(GAZETTEER_URL)
+      })
+      .catch(() => {
+        if (!cancelled) gazetteerFailedRef.current = true
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeHf, gazetteerRetry])
+
+  const landmarks = useMemo(() => {
+    if (!activeHf) return []
+    const features = tileFeaturesState?.hf === activeHf ? tileFeaturesState.features : []
+    const primary =
+      center?.primaryKind && center.name
+        ? { name: center.name, kind: center.primaryKind, lon: center.lon, lat: center.lat }
+        : null
+    return resolveLandmarks(activeHf, features, { primary, overlays })
+  }, [activeHf, tileFeaturesState, center, overlays])
+
+  useEffect(() => {
+    viewerRef.current?.setLandmarks(landmarks, (m) => fmtElev(m, units))
+  }, [landmarks, units])
 
   // Close the search dropdown on any press outside it
   useEffect(() => {
@@ -475,17 +529,22 @@ export default function App() {
       name: string | null,
       r?: number,
       s?: number,
-      opts?: { isPeak?: boolean; skipPrebake?: boolean },
+      opts?: { isPeak?: boolean; primaryKind?: LandmarkKind | null; skipPrebake?: boolean },
     ) => {
+      const reqId = ++areaReqRef.current
       let radius = r ?? radiusKm
       let px = s ?? size
-      const isPeak = opts?.isPeak ?? (name != null)
+      const primaryKind = resolvePrimaryKind({
+        primaryKind: opts?.primaryKind,
+        isPeak: opts?.isPeak,
+        name,
+      })
+      const isPeak = primaryKind !== null
       // Terrain centre. For a pre-baked summit this becomes the published
       // tile's centre, which for a grouped tile is not the summit itself;
       // `center` stays on the summit the user asked for, so the benchmark
       // hill-climb still starts from the right peak.
       let at = { lat, lon }
-      setCenter({ lat, lon, name, isPeak })
       setBusy('Locating terrain...')
       try {
         // A summit covered by the pre-bake opens as its published tile - the
@@ -494,6 +553,7 @@ export default function App() {
         // and takes the live path.
         if (PREBAKE_BASE && !opts?.skipPrebake) {
           const baked = await findBaked(PREBAKE_BASE, lat, lon)
+          if (reqId !== areaReqRef.current) return
           if (
             baked &&
             ((r === undefined && s === undefined) ||
@@ -504,28 +564,39 @@ export default function App() {
             at = { lat: baked.lat, lon: baked.lon }
           }
         }
-        setRadiusKm(radius)
-        setSize(px)
-        const got = await loadArea(at.lat, at.lon, radius, px, name, await capsRef.current, setBusy)
+        const got = await loadArea(at.lat, at.lon, radius, px, name, await capsRef.current, (msg) => {
+          if (reqId === areaReqRef.current) setBusy(msg)
+        })
+        if (reqId !== areaReqRef.current) return
         const m = got.meta
         viewerRef.current?.setTerrain(m, got.heights)
+        setActiveHf(viewerRef.current?.hf ?? null)
+        setRadiusKm(m.radius_km)
+        setSize(m.size)
+        setCenter({ lat, lon, name, isPeak, primaryKind })
         setMeta(m)
         setTextures(got.textures)
         setTerrainSource(got.source)
         setCustomLayers([])
-        if (layer.startsWith('custom:')) setLayer('shaded')
-        const hash = `lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&r=${radius}&s=${px}${
-          name ? `&name=${encodeURIComponent(name)}` : ''
-        }`
+        setLayer((prev) => (prev.startsWith('custom:') ? 'shaded' : prev))
+        const hash = encodeAreaHash({
+          lat,
+          lon,
+          radius: m.radius_km,
+          size: m.size,
+          name,
+          primaryKind,
+        })
         lastHashRef.current = hash
         location.hash = hash
       } catch (e) {
+        if (reqId !== areaReqRef.current) return
         showError(e)
       } finally {
-        setBusy(null)
+        if (reqId === areaReqRef.current) setBusy(null)
       }
     },
-    [radiusKm, size, layer, showError],
+    [radiusKm, size, showError],
   )
 
   /**
@@ -537,29 +608,46 @@ export default function App() {
     async (
       m: AreaMeta,
       name: string | null,
-      at?: { lat: number; lon: number; isPeak?: boolean } | null,
+      at?: { lat: number; lon: number; isPeak?: boolean; primaryKind?: LandmarkKind | null } | null,
     ) => {
+      const reqId = ++areaReqRef.current
       // `at` is the summit the session was looking at; on a grouped pre-baked
       // tile that is not the tile's centre, and the benchmark hill-climb has
       // to start from the summit.
       const c = at ?? { lat: m.lat, lon: m.lon }
-      setCenter({ lat: c.lat, lon: c.lon, name, isPeak: at?.isPeak })
+      const primaryKind = resolvePrimaryKind({
+        primaryKind: at?.primaryKind,
+        isPeak: at?.isPeak,
+        name,
+      })
+      const isPeak = primaryKind !== null
       setBusy('Loading cached terrain...')
       try {
         const got = await reloadArea(m, await capsRef.current)
+        if (reqId !== areaReqRef.current) return
         viewerRef.current?.setTerrain(got.meta, got.heights)
+        setActiveHf(viewerRef.current?.hf ?? null)
+        setRadiusKm(got.meta.radius_km)
+        setSize(got.meta.size)
+        setCenter({ lat: c.lat, lon: c.lon, name, isPeak, primaryKind })
         setMeta(got.meta)
         setTextures(got.textures)
         setTerrainSource(got.source)
-        const hash = `lat=${c.lat.toFixed(5)}&lon=${c.lon.toFixed(5)}&r=${m.radius_km}&s=${
-          m.size
-        }${name ? `&name=${encodeURIComponent(name)}` : ''}`
+        const hash = encodeAreaHash({
+          lat: c.lat,
+          lon: c.lon,
+          radius: got.meta.radius_km,
+          size: got.meta.size,
+          name,
+          primaryKind,
+        })
         lastHashRef.current = hash
         location.hash = hash
       } catch (e) {
+        if (reqId !== areaReqRef.current) return
         showError(e)
       } finally {
-        setBusy(null)
+        if (reqId === areaReqRef.current) setBusy(null)
       }
     },
     [showError],
@@ -574,6 +662,7 @@ export default function App() {
       const label = rawName ? stripTrackExt(rawName) : null
       await loadAreaAt(frame.lat, frame.lon, label, frame.radiusKm, sizeRef.current, {
         isPeak: false,
+        primaryKind: null,
         skipPrebake: true,
       })
       if (frame.clipped) {
@@ -638,16 +727,14 @@ export default function App() {
     }
   }, [showError])
 
-  const loadFromHash = useCallback(() => {
-    const p = new URLSearchParams(location.hash.slice(1))
-    const lat = parseFloat(p.get('lat') ?? '')
-    const lon = parseFloat(p.get('lon') ?? '')
-    if (!isFinite(lat) || !isFinite(lon)) return
-    const r = parseFloat(p.get('r') ?? '') || 4
-    const s = parseInt(p.get('s') ?? '') || 1024
-    setRadiusKm(r)
-    setSize(s)
-    void loadAreaAt(lat, lon, p.get('name'), r, s)
+  const loadFromHash = useCallback(async () => {
+    const parsed = parseAreaHash(location.hash)
+    if (!parsed) return
+    await loadAreaAt(parsed.lat, parsed.lon, parsed.name, parsed.radius, parsed.size, {
+      isPeak: parsed.primaryKind !== null,
+      primaryKind: parsed.primaryKind,
+      skipPrebake: parsed.primaryKind !== 'summit',
+    })
   }, [loadAreaAt])
 
   // Boot: restore the saved session, then let the URL hash (or a GPXkit
@@ -664,10 +751,8 @@ export default function App() {
         setLayer(saved.layer)
         setUnits(saved.units)
       }
-      const p = new URLSearchParams(location.hash.slice(1))
-      const hashLat = parseFloat(p.get('lat') ?? '')
-      const hashLon = parseFloat(p.get('lon') ?? '')
-      const hasHash = isFinite(hashLat) && isFinite(hashLon)
+      const parsedHash = parseAreaHash(location.hash)
+      const hasHash = parsedHash !== null
       const gpxkitAdded = consumeGpxkitHandoff()
       // The saved meta is reusable when the hash points at the same area (or
       // there is no hash at all) - that is the case that has to work offline.
@@ -678,20 +763,54 @@ export default function App() {
       const savedLon = saved?.area?.lon ?? saved?.meta?.lon ?? NaN
       const sameArea =
         saved?.meta != null &&
-        (!hasHash ||
-          (Math.abs(savedLat - hashLat) < 1e-5 &&
-            Math.abs(savedLon - hashLon) < 1e-5 &&
-            saved.meta.radius_km === (parseFloat(p.get('r') ?? '') || 4) &&
-            saved.meta.size === (parseInt(p.get('s') ?? '') || 1024)))
+        (!parsedHash ||
+          (Math.abs(savedLat - parsedHash.lat) < 1e-5 &&
+            Math.abs(savedLon - parsedHash.lon) < 1e-5 &&
+            saved.meta.radius_km === parsedHash.radius &&
+            saved.meta.size === parsedHash.size))
 
       if (!hasHash && gpxkitAdded.length > 0) {
         await fitTerrainToOverlays(gpxkitAdded)
       } else if (saved?.meta && sameArea) {
-        setRadiusKm(saved.meta.radius_km)
-        setSize(saved.meta.size)
-        await restoreArea(saved.meta, saved.area?.name ?? p.get('name'), saved.area)
+        if (parsedHash) {
+          const savedKind = resolvePrimaryKind({
+            primaryKind: saved.area?.primaryKind,
+            isPeak: saved.area?.isPeak,
+            name: saved.area?.name ?? null,
+          })
+          const hasSavedMeta =
+            saved.area != null &&
+            (saved.area.primaryKind !== undefined || saved.area.isPeak !== undefined)
+          const primaryKind = parsedHash.hasExplicitKind
+            ? parsedHash.primaryKind
+            : hasSavedMeta
+              ? savedKind
+              : parsedHash.primaryKind
+          const name = parsedHash.hasExplicitKind
+            ? parsedHash.name
+            : parsedHash.name ?? saved.area?.name ?? null
+          await restoreArea(saved.meta, name, {
+            lat: parsedHash.lat,
+            lon: parsedHash.lon,
+            isPeak: primaryKind !== null,
+            primaryKind,
+          })
+        } else {
+          const savedName = saved.area?.name ?? null
+          const primaryKind = resolvePrimaryKind({
+            primaryKind: saved.area?.primaryKind,
+            isPeak: saved.area?.isPeak,
+            name: savedName,
+          })
+          await restoreArea(saved.meta, savedName, {
+            lat: saved.area?.lat ?? saved.meta.lat,
+            lon: saved.area?.lon ?? saved.meta.lon,
+            isPeak: primaryKind !== null,
+            primaryKind,
+          })
+        }
       } else if (hasHash) {
-        loadFromHash()
+        await loadFromHash()
       }
       restored.current = true
     })()
@@ -711,6 +830,7 @@ export default function App() {
               size: meta?.size ?? size,
               name: center.name,
               isPeak: center.isPeak,
+              primaryKind: center.primaryKind,
             }
           : null,
         meta,
@@ -726,13 +846,20 @@ export default function App() {
   // Offline status, storage headroom, and the update prompt
   useEffect(() => {
     onUpdateReady(() => setUpdateReady(true))
-    const sync = () => setOffline(!navigator.onLine)
-    window.addEventListener('online', sync)
-    window.addEventListener('offline', sync)
+    const onOnline = () => {
+      setOffline(false)
+      if (gazetteerFailedRef.current) {
+        gazetteerFailedRef.current = false
+        setGazetteerRetry((n) => n + 1)
+      }
+    }
+    const onOffline = () => setOffline(true)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
     void storageInfo().then(setStorage)
     return () => {
-      window.removeEventListener('online', sync)
-      window.removeEventListener('offline', sync)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
     }
   }, [])
 
@@ -741,19 +868,41 @@ export default function App() {
   useEffect(() => {
     const onHash = () => {
       if (location.hash.slice(1) === lastHashRef.current) return
-      const p = new URLSearchParams(location.hash.slice(1))
-      const hasHash =
-        isFinite(parseFloat(p.get('lat') ?? '')) && isFinite(parseFloat(p.get('lon') ?? ''))
+      const parsed = parseAreaHash(location.hash)
       const gpxkitAdded = consumeGpxkitHandoff()
-      if (hasHash) {
-        loadFromHash()
+      if (parsed) {
+        const curMeta = metaRef.current
+        const curCenter = centerRef.current
+        const curLat = curCenter?.lat ?? curMeta?.lat ?? NaN
+        const curLon = curCenter?.lon ?? curMeta?.lon ?? NaN
+        const matchesLoaded =
+          curMeta != null &&
+          Math.abs(curLat - parsed.lat) < 1e-5 &&
+          Math.abs(curLon - parsed.lon) < 1e-5 &&
+          curMeta.radius_km === parsed.radius &&
+          curMeta.size === parsed.size
+        if (matchesLoaded && curMeta) {
+          const primaryKind = parsed.hasExplicitKind
+            ? parsed.primaryKind
+            : curCenter
+              ? curCenter.primaryKind
+              : parsed.primaryKind
+          void restoreArea(curMeta, parsed.name, {
+            lat: parsed.lat,
+            lon: parsed.lon,
+            isPeak: primaryKind !== null,
+            primaryKind,
+          })
+        } else {
+          void loadFromHash()
+        }
       } else if (gpxkitAdded.length > 0) {
         void fitTerrainToOverlays(gpxkitAdded)
       }
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
-  }, [consumeGpxkitHandoff, fitTerrainToOverlays, loadFromHash])
+  }, [consumeGpxkitHandoff, fitTerrainToOverlays, loadFromHash, restoreArea])
 
   // Ask the backend what this build supports. A packaged binary may ship
   // without GDAL, so the GeoTIFF control is feature-detected rather than
@@ -771,6 +920,7 @@ export default function App() {
     if (m) {
       void loadAreaAt(parseFloat(m[1]), parseFloat(m[2]), null, undefined, undefined, {
         isPeak: false,
+        primaryKind: null,
         skipPrebake: true,
       })
       return
@@ -940,6 +1090,8 @@ export default function App() {
         radius_km: meta.radius_km,
         size: meta.size,
         name: center.name,
+        isPeak: center.isPeak,
+        primaryKind: center.primaryKind,
       },
       layer: layer.startsWith('custom:') ? 'shaded' : layer,
       exaggeration: exag,
@@ -957,9 +1109,16 @@ export default function App() {
     try {
       const pf = JSON.parse(await file.text()) as ProjectFile
       if (pf.version !== 1) throw new Error('Unsupported project file version')
-      setRadiusKm(pf.area.radius_km)
-      setSize(pf.area.size)
-      await loadAreaAt(pf.area.lat, pf.area.lon, pf.area.name, pf.area.radius_km, pf.area.size)
+      const primaryKind = resolvePrimaryKind({
+        primaryKind: pf.area.primaryKind,
+        isPeak: pf.area.isPeak,
+        name: pf.area.name,
+      })
+      await loadAreaAt(pf.area.lat, pf.area.lon, pf.area.name, pf.area.radius_km, pf.area.size, {
+        isPeak: primaryKind !== null,
+        primaryKind,
+        skipPrebake: primaryKind !== 'summit',
+      })
       setOverlays(pf.overlays)
       setLayer(pf.layer)
     } catch (e) {
@@ -982,7 +1141,7 @@ export default function App() {
   }
 
   const exportPage = async () => {
-    const hfNow = viewerRef.current?.hf
+    const hfNow = activeHf
     if (!meta || !center || !hfNow) return
     setExportDialog(false)
     setBusy(exportFormat === 'epub' ? 'Building ePub...' : 'Building web page...')
@@ -992,6 +1151,8 @@ export default function App() {
         center,
         heights: hfNow.data,
         overlays,
+        landmarks,
+        labels: { peaks: showPeaks, passes: showPasses },
         layerIds: exportLayerIds,
         gridTarget: exportQuality === 'full' ? meta.width : 1024,
         textureSize: 2048,
@@ -1011,9 +1172,8 @@ export default function App() {
   }
 
   const exportUsdzFile = async () => {
-    const viewer = viewerRef.current
-    const hfNow = viewer?.hf
-    if (!meta || !center || !viewer || !hfNow) return
+    const hfNow = activeHf
+    if (!meta || !center || !hfNow) return
     setBusy('Building USDZ...')
     try {
       await exportUsdz({
@@ -1025,7 +1185,9 @@ export default function App() {
         textures,
         customLayers,
         exaggeration: exag,
-        summit: viewer.summitInfo,
+        landmarks,
+        labels: { peaks: showPeaks, passes: showPasses },
+        units,
       })
     } catch (e) {
       showError(e)
@@ -1212,7 +1374,7 @@ export default function App() {
   }, [meta, exportQuality, exportLayerIds, overlays])
 
   const selected = overlays.find((o) => o.id === selectedId) ?? null
-  const hf = viewerRef.current?.hf ?? null
+  const hf = activeHf
   const elevOf = (lon: number | null, lat: number | null): number | null => {
     if (lon == null || lat == null || !hf) return null
     const sc = hf.sceneFromLonLat(lon, lat)
@@ -1245,7 +1407,20 @@ export default function App() {
   const gpsInBounds =
     gpsFix != null && hf != null && hf.sceneFromLonLat(gpsFix.lon, gpsFix.lat) != null
   const gpsDemElev = gpsFix ? elevOf(gpsFix.lon, gpsFix.lat) : null
-  const gpsRefTarget = viewerRef.current?.summitInfo ?? (center ? { lon: center.lon, lat: center.lat, name: center.name } : null)
+  const gpsRefTarget = useMemo(() => {
+    if (!gpsFix) return null
+    const areaCenter = meta
+      ? { lon: meta.lon, lat: meta.lat }
+      : center
+        ? { lon: center.lon, lat: center.lat }
+        : null
+    return selectGpsRefTarget(
+      landmarks,
+      { peaks: showPeaks, passes: showPasses },
+      gpsFix,
+      areaCenter,
+    )
+  }, [gpsFix, landmarks, showPeaks, showPasses, meta, center])
   const gpsDistKm =
     gpsFix && gpsRefTarget
       ? distanceKm(gpsFix.lon, gpsFix.lat, gpsRefTarget.lon, gpsRefTarget.lat)
@@ -1373,7 +1548,10 @@ export default function App() {
                           onClick={() => {
                             setPeakIndex(null)
                             setQ(p.n)
-                            void loadAreaAt(p.lat, p.lon, p.n)
+                            void loadAreaAt(p.lat, p.lon, p.n, undefined, undefined, {
+                              isPeak: true,
+                              primaryKind: 'summit',
+                            })
                           }}
                         >
                           <span className="result-name">{p.n}</span>
@@ -1393,7 +1571,12 @@ export default function App() {
                         setResults([])
                         setSearched(false)
                         setQ(shortName(r.name))
-                        void loadAreaAt(r.lat, r.lon, shortName(r.name))
+                        const kind = searchTypeToPrimaryKind(r.type)
+                        void loadAreaAt(r.lat, r.lon, shortName(r.name), undefined, undefined, {
+                          isPeak: kind !== null,
+                          primaryKind: kind,
+                          skipPrebake: kind !== 'summit',
+                        })
                       }}
                     >
                       <span className="result-name">{shortName(r.name)}</span>
@@ -1416,7 +1599,13 @@ export default function App() {
 
         {meta && (
           <section className="sheet">
-            <h2>Peak Data</h2>
+            <h2>
+              {center?.primaryKind === 'summit'
+                ? 'Peak Data'
+                : center?.primaryKind === 'pass'
+                  ? 'Pass Data'
+                  : 'Area'}
+            </h2>
             <div className="sheet-name">{center?.name ?? 'Unnamed area'}</div>
             <div className="mono sheet-line">{formatDMS(meta.lat, meta.lon)}</div>
             <div className="mono sheet-line">
@@ -1456,7 +1645,13 @@ export default function App() {
           {center && (
             <button
               className="primary"
-              onClick={() => void loadAreaAt(center.lat, center.lon, center.name, radiusKm, size)}
+              onClick={() =>
+                void loadAreaAt(center.lat, center.lon, center.name, radiusKm, size, {
+                  isPeak: center.isPeak,
+                  primaryKind: center.primaryKind,
+                  skipPrebake: center.primaryKind !== 'summit',
+                })
+              }
             >
               Rebuild terrain
             </button>
@@ -1586,6 +1781,29 @@ export default function App() {
               onChange={(e) => setSunAlt(parseInt(e.target.value, 10))}
             />
           </label>
+          <div className="label-toggles">
+            <span className="label-toggles-head">Labels</span>
+            <div className="label-toggles-group">
+              <label className="label-check">
+                <input
+                  type="checkbox"
+                  checked={showPeaks}
+                  disabled={!meta}
+                  onChange={(e) => setShowPeaks(e.target.checked)}
+                />
+                <span>Peaks</span>
+              </label>
+              <label className="label-check">
+                <input
+                  type="checkbox"
+                  checked={showPasses}
+                  disabled={!meta}
+                  onChange={(e) => setShowPasses(e.target.checked)}
+                />
+                <span>Passes</span>
+              </label>
+            </div>
+          </div>
         </section>
 
         <section>
@@ -1870,10 +2088,9 @@ export default function App() {
                       })}`
                     : 'Manual'}
                 </div>
-                {gpsDistKm != null && gpsBearing != null && gpsDistKm > 0.02 && (
+                {gpsDistKm != null && gpsBearing != null && gpsDistKm > 0.02 && gpsRefTarget && (
                   <div className="here-stat-muted">
-                    {fmtDistKm(gpsDistKm, units)} {gpsBearing} to{' '}
-                    {gpsRefTarget?.name ?? 'high point'}
+                    {fmtDistKm(gpsDistKm, units)} {gpsBearing} to {gpsRefTarget.name}
                   </div>
                 )}
                 {meta ? (
@@ -1918,6 +2135,7 @@ export default function App() {
                   onClick={() => {
                     void loadAreaAt(gpsFix.lat, gpsFix.lon, null, undefined, undefined, {
                       isPeak: false,
+                      primaryKind: null,
                       skipPrebake: true,
                     })
                   }}

@@ -107,6 +107,95 @@ img {
   touch-action: none;
 }
 
+/* ---- projected terrain landmarks ---- */
+
+.mtn-labels {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.mtn-labels[hidden] {
+  display: none;
+}
+
+.mtn-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.mtn-label-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2px 6px 3px;
+  background: rgba(246, 242, 232, 0.88);
+  border: 1px solid rgba(42, 33, 24, 0.55);
+  border-radius: 1px;
+  line-height: 1.15;
+  text-align: center;
+}
+
+.mtn-label--primary .mtn-label-chip {
+  padding: 3px 8px 4px;
+  background: rgba(246, 242, 232, 0.95);
+  border: 1.5px solid var(--ink);
+  box-shadow: 2px 2px 0 rgba(42, 33, 24, 0.22);
+}
+
+.mtn-label--pass .mtn-label-chip {
+  border-color: rgba(122, 74, 33, 0.65);
+  border-top: 2px solid var(--contour);
+}
+
+.mtn-label--pass.mtn-label--primary .mtn-label-chip {
+  border-color: var(--ink);
+  border-top: 2.5px solid var(--contour);
+}
+
+.mtn-label-name {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--ink);
+  max-width: 136px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mtn-label--primary .mtn-label-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  max-width: 164px;
+}
+
+.mtn-label-elev {
+  font-size: 9.5px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+.mtn-label--primary .mtn-label-elev {
+  font-size: 10.5px;
+}
+
+.mtn-label-glyph {
+  display: block;
+  flex: 0 0 auto;
+}
+
 /* ---- controls ---- */
 
 button {
@@ -318,6 +407,34 @@ input[type='range'] {
   font: inherit;
   font-size: 13px;
   color: inherit;
+}
+
+.shade-row[hidden] {
+  display: none;
+}
+
+.shade-checks {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.shade-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.shade-check input {
+  accent-color: var(--contour);
+  margin: 0;
+  width: 16px;
+  height: 16px;
 }
 
 .shade-btn {

@@ -1,8 +1,14 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
+
+function standaloneViewerRev(): string {
+  const file = resolve(__dirname, 'public/standalone-viewer.js')
+  if (!existsSync(file)) return 'dev'
+  return createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 12)
+}
 
 /**
  * Emits dist/sw.js from src/sw-template.js with the real hashed asset names
@@ -52,6 +58,9 @@ export default defineConfig({
   // Set MTNMKR_BASE when deploying under a subdirectory, e.g.
   // MTNMKR_BASE=/mtnmkr/ npm run build  ->  https://example.com/mtnmkr/
   base: process.env.MTNMKR_BASE ?? '/',
+  define: {
+    __STANDALONE_VIEWER_REV__: JSON.stringify(standaloneViewerRev()),
+  },
   plugins: [react(), serviceWorker()],
   server: {
     proxy: {

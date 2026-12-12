@@ -1,4 +1,4 @@
-import type { AreaMeta, Overlay } from '../types'
+import type { AreaMeta, LabelVisibility, Landmark, Overlay } from '../types'
 
 /** id of the inline <script type="application/json"> block in the exported html */
 export const PAYLOAD_SCRIPT_ID = 'mtnmkr-data'
@@ -30,5 +30,7 @@ export interface StandalonePayload {
   initialLayer: string
   exaggeration: number
   overlays: Overlay[]
+  landmarks?: Landmark[]
+  labels?: LabelVisibility
   attribution: string
 }

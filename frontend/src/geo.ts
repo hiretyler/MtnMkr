@@ -63,29 +63,43 @@ export class Heightfield {
    * would require descending through the connecting saddle first (The
    * Prow sits 151 m from Kit Carson Peak; a window search marked Kit
    * Carson). The 2-cell look-ahead steps over micro-bumps in lidar
-   * grids without crossing real notches. Falls back to the area-wide
+   * grids without crossing real notches. Optional maxDistM bounds total
+   * horizontal travel from the start coordinates so an imprecise flank
+   * point cannot walk onto a different peak. Falls back to the area-wide
    * high point if the coordinates are outside the area.
    */
   summitFrom(
     lon: number,
     lat: number,
-  ): { x: number; z: number; lon: number; lat: number; elev: number } {
+    maxDistM = Infinity,
+  ): { x: number; z: number; lon: number; lat: number; elev: number; hitEdge: boolean } {
     const sc = this.sceneFromLonLat(lon, lat)
-    if (!sc) return this.highPoint()
+    if (!sc) return { ...this.highPoint(), hitEdge: true }
     const { width: W, height: H } = this.meta
-    let gx = Math.round(((sc[0] + this.half) / (2 * this.half)) * (W - 1))
-    let gy = Math.round(((sc[1] + this.half) / (2 * this.half)) * (H - 1))
+    const [startX, startZ] = sc
+    const span = 2 * this.half
+    const maxDist2 = isFinite(maxDistM) ? maxDistM * maxDistM : Infinity
+    let gx = Math.round(((startX + this.half) / span) * (W - 1))
+    let gy = Math.round(((startZ + this.half) / span) * (H - 1))
     let cur = gy * W + gx
     for (let iter = 0; iter < 5000; iter++) {
       let best = cur
       for (let dy = -2; dy <= 2; dy++) {
         const r = gy + dy
         if (r < 0 || r >= H) continue
+        const nz = -this.half + (r / (H - 1)) * span
         for (let dx = -2; dx <= 2; dx++) {
           const c = gx + dx
           if (c < 0 || c >= W) continue
           const i = r * W + c
-          if (this.data[i] > this.data[best]) best = i
+          if (this.data[i] <= this.data[best]) continue
+          if (maxDist2 < Infinity) {
+            const nx = -this.half + (c / (W - 1)) * span
+            const ddx = nx - startX
+            const ddz = nz - startZ
+            if (ddx * ddx + ddz * ddz > maxDist2) continue
+          }
+          best = i
         }
       }
       if (best === cur) break
@@ -93,7 +107,17 @@ export class Heightfield {
       gy = Math.floor(cur / W)
       gx = cur % W
     }
-    return this.pointAt(cur)
+    const hitEdge = gx <= 1 || gx >= W - 2 || gy <= 1 || gy >= H - 2
+    return { ...this.pointAt(cur), hitEdge }
+  }
+
+  /** Project lon/lat into scene XZ without rejecting coordinates outside the tile. */
+  sceneFromLonLatUnclamped(lon: number, lat: number): [number, number] {
+    const [mx, my] = lonLatToMerc(lon, lat)
+    const [xmin, ymin, xmax, ymax] = this.meta.bbox3857
+    const tx = (mx - xmin) / (xmax - xmin)
+    const ty = (ymax - my) / (ymax - ymin)
+    return [-this.half + tx * 2 * this.half, -this.half + ty * 2 * this.half]
   }
 
   sceneFromLonLat(lon: number, lat: number): [number, number] | null {
@@ -208,6 +232,106 @@ export class Heightfield {
       prevAbove = true
     }
     return null
+  }
+
+  /**
+   * Allocation-free visibility check from camera (ox, oy, oz) to target
+   * (tx, ty, tz) in scene space, where terrain y is (h - base) * exag.
+   * Returns true if terrain intercepts the segment before reaching the
+   * target minus a small step-coupled endpoint tolerance.
+   */
+  isOccluded(
+    ox: number,
+    oy: number,
+    oz: number,
+    tx: number,
+    ty: number,
+    tz: number,
+    exag: number,
+    base = 0,
+  ): boolean {
+    const dx = tx - ox
+    const dy = ty - oy
+    const dz = tz - oz
+    const dist = Math.hypot(dx, dy, dz)
+    if (dist < 1e-3) return false
+
+    const ux = dx / dist
+    const uy = dy / dist
+    const uz = dz / dist
+    const half = this.half
+
+    let tMin = 0
+    let tMax = dist
+
+    if (Math.abs(ux) < 1e-12) {
+      if (ox < -half || ox > half) return false
+    } else {
+      let t0 = (-half - ox) / ux
+      let t1 = (half - ox) / ux
+      if (t0 > t1) {
+        const tmp = t0
+        t0 = t1
+        t1 = tmp
+      }
+      if (t0 > tMin) tMin = t0
+      if (t1 < tMax) tMax = t1
+      if (tMin > tMax) return false
+    }
+
+    if (Math.abs(uz) < 1e-12) {
+      if (oz < -half || oz > half) return false
+    } else {
+      let t0 = (-half - oz) / uz
+      let t1 = (half - oz) / uz
+      if (t0 > t1) {
+        const tmp = t0
+        t0 = t1
+        t1 = tmp
+      }
+      if (t0 > tMin) tMin = t0
+      if (t1 < tMax) tMax = t1
+      if (tMin > tMax) return false
+    }
+
+    const maxY = (this.meta.max_elev - base) * exag
+    if (oy + uy * tMin > maxY) {
+      if (uy >= 0) return false
+      const tDrop = (maxY - oy) / uy
+      if (tDrop > tMin) tMin = tDrop
+    }
+
+    const step = Math.max(this.meta.resolution_m, (2 * half) / 2000)
+    const tol = Math.min(dist * 0.05, Math.max(step * 1.5, this.meta.resolution_m * 1.5))
+    const tEnd = Math.min(tMax, dist - tol)
+    if (tMin > tEnd) return false
+
+    let tPrev = tMin
+    let t = tMin
+    for (;;) {
+      const px = ox + ux * t
+      const py = oy + uy * t
+      const pz = oz + uz * t
+      if (py <= (this.heightAt(px, pz) - base) * exag) {
+        if (t === tMin) return true
+        let lo = tPrev
+        let hi = t
+        for (let i = 0; i < 8; i++) {
+          const mid = (lo + hi) * 0.5
+          const mx = ox + ux * mid
+          const my = oy + uy * mid
+          const mz = oz + uz * mid
+          if (my <= (this.heightAt(mx, mz) - base) * exag) hi = mid
+          else lo = mid
+        }
+        return hi < dist - tol
+      }
+      if (t >= tEnd) break
+      tPrev = t
+      t += step
+      if (t > tEnd) t = tEnd
+    }
+    return false
   }
 }
 

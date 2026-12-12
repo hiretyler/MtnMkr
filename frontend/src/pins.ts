@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import type { LandmarkKind } from './types'
 
 /**
  * Canvas-drawn map pins in the survey-marker idiom: a circular head on a
@@ -107,24 +108,45 @@ function ellipsize(ctx: CanvasRenderingContext2D, text: string, maxW: number): s
   return `${t}…`
 }
 
-export function makeSummitTexture(elevLabel: string, name?: string | null): THREE.CanvasTexture {
+export function makeSummitTexture(
+  elevLabel: string,
+  name?: string | null,
+  kind: LandmarkKind = 'summit',
+): THREE.CanvasTexture {
   const canvas = document.createElement('canvas')
   canvas.width = SW
   canvas.height = SH
   const ctx = canvas.getContext('2d')!
   const cx = SW / 2
 
-  // Triangle sitting on the anchor point
-  ctx.beginPath()
-  ctx.moveTo(cx, SH - 30)
-  ctx.lineTo(cx - 15, SH - 4)
-  ctx.lineTo(cx + 15, SH - 4)
-  ctx.closePath()
-  ctx.fillStyle = '#2A2118'
-  ctx.strokeStyle = '#F6F2E8'
-  ctx.lineWidth = 5
-  ctx.stroke()
-  ctx.fill()
+  if (kind === 'pass') {
+    // Classic USGS saddle / pass twin-arc symbol )( sitting on the anchor point
+    const drawArcs = (stroke: string, width: number) => {
+      ctx.strokeStyle = stroke
+      ctx.lineWidth = width
+      ctx.lineCap = 'round'
+      ctx.beginPath()
+      ctx.moveTo(cx - 18, SH - 28)
+      ctx.quadraticCurveTo(cx - 6, SH - 16, cx - 18, SH - 4)
+      ctx.moveTo(cx + 18, SH - 28)
+      ctx.quadraticCurveTo(cx + 6, SH - 16, cx + 18, SH - 4)
+      ctx.stroke()
+    }
+    drawArcs('#F6F2E8', 11)
+    drawArcs('#7A4A21', 5.5)
+  } else {
+    // Triangle sitting on the anchor point
+    ctx.beginPath()
+    ctx.moveTo(cx, SH - 30)
+    ctx.lineTo(cx - 15, SH - 4)
+    ctx.lineTo(cx + 15, SH - 4)
+    ctx.closePath()
+    ctx.fillStyle = '#2A2118'
+    ctx.strokeStyle = '#F6F2E8'
+    ctx.lineWidth = 5
+    ctx.stroke()
+    ctx.fill()
+  }
 
   const nameFont = '600 30px "Barlow Semi Condensed", sans-serif'
   const elevFont = '500 26px "IBM Plex Mono", monospace'
@@ -141,7 +163,7 @@ export function makeSummitTexture(elevLabel: string, name?: string | null): THRE
   const chipY = SH - 34 - chipH
 
   ctx.fillStyle = 'rgba(246, 242, 232, 0.95)'
-  ctx.strokeStyle = '#2A2118'
+  ctx.strokeStyle = kind === 'pass' ? '#7A4A21' : '#2A2118'
   ctx.lineWidth = 3
   ctx.fillRect(cx - chipW / 2, chipY, chipW, chipH)
   ctx.strokeRect(cx - chipW / 2, chipY, chipW, chipH)

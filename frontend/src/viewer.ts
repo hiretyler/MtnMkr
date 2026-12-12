@@ -15,21 +15,10 @@ import type { LightingJob, LightingResult } from './lighting-worker'
 import {
   makeNotePinTexture,
   makePhotoPinTexture,
-  makeSummitTexture,
   makeUserPositionTexture,
   PIN_ASPECT,
-  SUMMIT_ASPECT,
 } from './pins'
-import type { AreaMeta, Overlay } from './types'
-
-export interface SummitInfo {
-  lon: number
-  lat: number
-  elev: number
-  label: string
-  /** Peak name shown above the elevation, when the load was a named peak */
-  name?: string | null
-}
+import type { AreaMeta, LabelVisibility, Landmark, LandmarkKind, Overlay } from './types'
 
 export interface UserPositionInfo {
   lon: number
@@ -271,6 +260,73 @@ interface DetailDem {
   offS: number
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg'
+const MAX_OCCLUSION_RAYS = 64
+
+interface LabelNode {
+  lm: Landmark
+  el: HTMLDivElement
+  x: number
+  z: number
+  anchorElev: number
+  inBounds: boolean
+  halfW: number
+  height: number
+}
+
+/**
+ * Build a cartographic landmark glyph using explicit SVG namespaces so the
+ * DOM renders identically in HTML and Apple Books strict XHTML.
+ */
+function makeGlyphSvg(kind: LandmarkKind, primary: boolean): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg')
+  svg.setAttribute('class', 'mtn-label-glyph')
+  svg.setAttribute('aria-hidden', 'true')
+  if (kind === 'summit') {
+    const w = primary ? 16 : 14
+    const h = primary ? 12 : 10
+    svg.setAttribute('width', String(w))
+    svg.setAttribute('height', String(h))
+    svg.setAttribute('viewBox', `0 0 ${w} ${h}`)
+    const poly = document.createElementNS(SVG_NS, 'polygon')
+    poly.setAttribute(
+      'points',
+      primary ? '8,1.5 14.5,11 1.5,11' : '7,1.5 12.5,9 1.5,9',
+    )
+    poly.setAttribute('fill', primary ? '#2A2118' : '#F6F2E8')
+    poly.setAttribute('stroke', primary ? '#F6F2E8' : '#2A2118')
+    poly.setAttribute('stroke-width', '1.6')
+    poly.setAttribute('stroke-linejoin', 'round')
+    svg.appendChild(poly)
+  } else {
+    svg.setAttribute('width', '18')
+    svg.setAttribute('height', '12')
+    svg.setAttribute('viewBox', '0 0 18 12')
+    const d1 = 'M3.5,1.5 Q7.2,6 3.5,10.5'
+    const d2 = 'M14.5,1.5 Q10.8,6 14.5,10.5'
+    for (const d of [d1, d2]) {
+      const halo = document.createElementNS(SVG_NS, 'path')
+      halo.setAttribute('d', d)
+      halo.setAttribute('fill', 'none')
+      halo.setAttribute('stroke', '#F6F2E8')
+      halo.setAttribute('stroke-width', '3.6')
+      halo.setAttribute('stroke-linecap', 'round')
+      svg.appendChild(halo)
+    }
+    const ink = primary ? '#2A2118' : '#7A4A21'
+    for (const d of [d1, d2]) {
+      const arc = document.createElementNS(SVG_NS, 'path')
+      arc.setAttribute('d', d)
+      arc.setAttribute('fill', 'none')
+      arc.setAttribute('stroke', ink)
+      arc.setAttribute('stroke-width', '1.8')
+      arc.setAttribute('stroke-linecap', 'round')
+      svg.appendChild(arc)
+    }
+  }
+  return svg
+}
+
 export class Viewer {
   private renderer: THREE.WebGLRenderer
   private scene = new THREE.Scene()
@@ -286,8 +342,18 @@ export class Viewer {
   private lineMaterials: LineMaterial[] = []
   private pinTextures = new Map<string, THREE.CanvasTexture>()
   private notePinTexture: THREE.CanvasTexture
-  private summitTexture: THREE.CanvasTexture | null = null
-  private summit: SummitInfo | null = null
+  private labelRoot: HTMLDivElement
+  private landmarks: Landmark[] = []
+  private labelNodes: LabelNode[] = []
+  private labelVis: LabelVisibility = { peaks: true, passes: true }
+  private formatElev: (m: number) => string = (m) => `${Math.round(m)} m`
+  private labelViewProj = new THREE.Matrix4()
+  private labelProj = new THREE.Vector4()
+  private placedRects: number[] = []
+  private lastLabelMvp = new Float32Array(16)
+  private lastLabelW = 0
+  private lastLabelH = 0
+  private labelsDirty = true
   private raycaster = new THREE.Raycaster()
   private resizeObserver: ResizeObserver
   private textureToken = 0
@@ -442,6 +508,15 @@ export class Viewer {
 
     this.notePinTexture = makeNotePinTexture()
 
+    // Projected landmark overlay sits right after <canvas> in DOM order so it
+    // renders above WebGL and strictly below all stage chrome (compass, HUD,
+    // inspector, panels) without needing an elevated z-index.
+    this.labelRoot = document.createElement('div')
+    this.labelRoot.className = 'mtn-labels'
+    this.labelRoot.setAttribute('aria-hidden', 'true')
+    this.labelRoot.hidden = true
+    canvas.insertAdjacentElement('afterend', this.labelRoot)
+
     canvas.addEventListener('pointerdown', this.onPointerDown)
     canvas.addEventListener('pointerup', this.onPointerUp)
 
@@ -460,8 +535,8 @@ export class Viewer {
     return this.exag
   }
 
-  get summitInfo(): SummitInfo | null {
-    return this.summit
+  get landmarkList(): readonly Landmark[] {
+    return this.landmarks
   }
 
   private elevToY(elev: number): number {
@@ -531,6 +606,8 @@ export class Viewer {
       }
     }
     this.controls.update()
+    this.syncLandmarkAnchors()
+    this.labelsDirty = true
     this.renderOverlays()
     this.renderUserPosition()
   }
@@ -555,6 +632,7 @@ export class Viewer {
     // detail patch without waiting for a camera nudge
     this.restHandled = false
     this.lastMoveAt = performance.now()
+    this.labelsDirty = true
     this.renderOverlays()
     this.renderUserPosition()
   }
@@ -1189,28 +1267,243 @@ export class Viewer {
     }
   }
 
+  // ---- projected landmarks ----------------------------------------------
+
   /**
-   * Set (or update/clear) the summit benchmark. The caller decides where
-   * the summit is - the peak the user asked for, not necessarily the
-   * area's highest sample.
+   * Set the resolved terrain landmarks (summits and passes) and elevation
+   * formatter. Builds pooled DOM nodes and measures them once up front so
+   * tick() never triggers layout reads.
    */
-  setSummit(info: SummitInfo | null): void {
-    if (!info) {
-      this.summit = null
-      this.summitTexture?.dispose()
-      this.summitTexture = null
-    } else {
-      if (
-        !this.summit ||
-        this.summit.label !== info.label ||
-        this.summit.name !== info.name
-      ) {
-        this.summitTexture?.dispose()
-        this.summitTexture = makeSummitTexture(info.label, info.name)
-      }
-      this.summit = info
+  setLandmarks(landmarks: Landmark[], formatElev: (m: number) => string): void {
+    this.landmarks = landmarks
+    this.formatElev = formatElev
+    this.rebuildLabelNodes()
+    this.syncLandmarkAnchors()
+    this.labelsDirty = true
+  }
+
+  /** Toggle visibility of summit and pass labels without rebuilding DOM. */
+  setLabelVisibility(opts: LabelVisibility): void {
+    if (this.labelVis.peaks === opts.peaks && this.labelVis.passes === opts.passes) return
+    this.labelVis = { peaks: opts.peaks, passes: opts.passes }
+    this.labelsDirty = true
+  }
+
+  private rebuildLabelNodes(): void {
+    this.labelRoot.replaceChildren()
+    this.labelNodes = []
+    if (this.landmarks.length === 0) {
+      this.labelRoot.hidden = true
+      return
     }
-    this.renderOverlays()
+
+    const wasHidden = this.labelRoot.hidden
+    if (wasHidden) {
+      this.labelRoot.style.visibility = 'hidden'
+      this.labelRoot.hidden = false
+    }
+
+    for (let i = 0; i < this.landmarks.length; i++) {
+      const lm = this.landmarks[i]
+      const el = document.createElement('div')
+      el.className = `mtn-label mtn-label--${lm.kind}${lm.primary ? ' mtn-label--primary' : ''}`
+      el.style.visibility = 'hidden'
+
+      const chip = document.createElement('div')
+      chip.className = 'mtn-label-chip'
+      if (lm.name) {
+        const nameSpan = document.createElement('span')
+        nameSpan.className = 'mtn-label-name'
+        nameSpan.textContent = lm.name
+        chip.appendChild(nameSpan)
+      }
+      const elevSpan = document.createElement('span')
+      elevSpan.className = 'mtn-label-elev mono'
+      elevSpan.textContent = this.formatElev(lm.elev)
+      chip.appendChild(elevSpan)
+
+      el.appendChild(chip)
+      el.appendChild(makeGlyphSvg(lm.kind, Boolean(lm.primary)))
+      this.labelRoot.appendChild(el)
+
+      this.labelNodes.push({
+        lm,
+        el,
+        x: 0,
+        z: 0,
+        anchorElev: lm.elev,
+        inBounds: false,
+        halfW: 0,
+        height: 0,
+      })
+    }
+
+    // Batch-measure all nodes in one pass before hiding them so tick() never
+    // reads offsetWidth / getBoundingClientRect.
+    for (let i = 0; i < this.labelNodes.length; i++) {
+      const n = this.labelNodes[i]
+      n.halfW = n.el.offsetWidth * 0.5
+      n.height = n.el.offsetHeight
+    }
+    for (let i = 0; i < this.labelNodes.length; i++) {
+      const el = this.labelNodes[i].el
+      el.style.display = 'none'
+      el.style.visibility = ''
+    }
+
+    if (wasHidden) {
+      this.labelRoot.style.visibility = ''
+      this.labelRoot.hidden = true
+    }
+  }
+
+  /**
+   * Cache each landmark's scene XZ and anchor elevation on the currently
+   * rendered heightfield. Downsampled standalone exports keep full-resolution
+   * elevation text while anchoring cleanly to the rendered surface.
+   */
+  private syncLandmarkAnchors(): void {
+    const hf = this.hfInternal
+    for (let i = 0; i < this.labelNodes.length; i++) {
+      const n = this.labelNodes[i]
+      if (!hf) {
+        n.inBounds = false
+        continue
+      }
+      const sc = hf.sceneFromLonLat(n.lm.lon, n.lm.lat)
+      if (!sc) {
+        n.inBounds = false
+        continue
+      }
+      n.x = sc[0]
+      n.z = sc[1]
+      n.anchorElev = hf.heightAt(sc[0], sc[1])
+      n.inBounds = true
+    }
+  }
+
+  /**
+   * Project landmarks to screen space, cull overlaps against confirmed visible
+   * higher-priority labels, and hide landmarks occluded behind terrain ridges.
+   */
+  private updateLabels(): void {
+    const hf = this.hfInternal
+    if (
+      !hf ||
+      this.labelNodes.length === 0 ||
+      (!this.labelVis.peaks && !this.labelVis.passes)
+    ) {
+      if (!this.labelRoot.hidden) this.labelRoot.hidden = true
+      this.labelsDirty = false
+      return
+    }
+    if (this.labelRoot.hidden) this.labelRoot.hidden = false
+
+    const w = this.canvas.clientWidth
+    const h = this.canvas.clientHeight
+    if (w === 0 || h === 0) return
+
+    this.camera.updateMatrixWorld()
+    this.labelViewProj.multiplyMatrices(
+      this.camera.projectionMatrix,
+      this.camera.matrixWorldInverse,
+    )
+
+    const m = this.labelViewProj.elements
+    const prev = this.lastLabelMvp
+    let moved = this.labelsDirty || w !== this.lastLabelW || h !== this.lastLabelH
+    if (!moved) {
+      for (let i = 0; i < 16; i++) {
+        if (m[i] !== prev[i]) {
+          moved = true
+          break
+        }
+      }
+    }
+    if (!moved) return
+
+    for (let i = 0; i < 16; i++) prev[i] = m[i]
+    this.lastLabelW = w
+    this.lastLabelH = h
+    this.labelsDirty = false
+
+    const rects = this.placedRects
+    rects.length = 0
+    let raysCast = 0
+
+    const camX = this.camera.position.x
+    const camY = this.camera.position.y
+    const camZ = this.camera.position.z
+    const res = hf.meta.resolution_m
+    const minElev = hf.meta.min_elev
+    const exag = this.exag
+    const showPeaks = this.labelVis.peaks
+    const showPasses = this.labelVis.passes
+    const proj = this.labelProj
+
+    for (let i = 0; i < this.labelNodes.length; i++) {
+      const node = this.labelNodes[i]
+      const kind = node.lm.kind
+      if (!node.inBounds || (kind === 'summit' ? !showPeaks : !showPasses)) {
+        node.el.style.display = 'none'
+        continue
+      }
+
+      const wy = (node.anchorElev - minElev) * exag
+      proj.set(node.x, wy, node.z, 1).applyMatrix4(this.labelViewProj)
+      if (proj.w <= 0) {
+        node.el.style.display = 'none'
+        continue
+      }
+      const invW = 1 / proj.w
+      const ndcZ = proj.z * invW
+      if (ndcZ < -1 || ndcZ > 1) {
+        node.el.style.display = 'none'
+        continue
+      }
+
+      const px = (proj.x * invW * 0.5 + 0.5) * w
+      const py = (-proj.y * invW * 0.5 + 0.5) * h
+      if (px < -node.halfW || px > w + node.halfW || py < 0 || py > h + node.height) {
+        node.el.style.display = 'none'
+        continue
+      }
+
+      const l = px - node.halfW - 6
+      const t = py - node.height - 4
+      const r = px + node.halfW + 6
+      const b = py + 4
+
+      // Check collision against already confirmed visible labels first to
+      // save occlusion rays on candidates that would be overlapped anyway.
+      let blocked = false
+      for (let j = 0; j < rects.length; j += 4) {
+        if (l < rects[j + 2] && r > rects[j] && t < rects[j + 3] && b > rects[j + 1]) {
+          blocked = true
+          break
+        }
+      }
+      if (blocked) {
+        node.el.style.display = 'none'
+        continue
+      }
+
+      if (raysCast >= MAX_OCCLUSION_RAYS) {
+        node.el.style.display = 'none'
+        continue
+      }
+      raysCast++
+
+      const lift = Math.max(kind === 'pass' ? 8 : 4, res * (kind === 'pass' ? 2 : 1.5)) * exag
+      if (hf.isOccluded(camX, camY, camZ, node.x, wy + lift, node.z, exag, minElev)) {
+        node.el.style.display = 'none'
+        continue
+      }
+
+      rects.push(l, t, r, b)
+      node.el.style.display = ''
+      node.el.style.transform = `translate3d(${Math.round(px)}px, ${Math.round(py)}px, 0) translate(-50%, -100%)`
+    }
   }
 
   // ---- user position ----------------------------------------------------
@@ -1356,21 +1649,6 @@ export class Viewer {
       if (!liveIds.has(id)) {
         tex.dispose()
         this.pinTextures.delete(id)
-      }
-    }
-
-    if (this.summit && this.summitTexture) {
-      const sc = hf.sceneFromLonLat(this.summit.lon, this.summit.lat)
-      if (sc) {
-        const sprite = new THREE.Sprite(
-          new THREE.SpriteMaterial({ map: this.summitTexture, sizeAttenuation: true }),
-        )
-        sprite.center.set(0.5, 0.02)
-        const s = pinH * 0.85
-        sprite.scale.set(s * SUMMIT_ASPECT, s, 1)
-        sprite.position.set(sc[0], this.elevToY(this.summit.elev), sc[1])
-        // Not in pinSprites: the benchmark is terrain furniture, not clickable
-        this.overlayGroup.add(sprite)
       }
     }
 
@@ -1626,6 +1904,7 @@ export class Viewer {
       if (t >= 1) this.northAnim = null
     }
     this.controls.update()
+    this.updateLabels()
 
     const now = performance.now()
     this.trackCameraRest(now)
@@ -1654,6 +1933,7 @@ export class Viewer {
     this.camera.aspect = w / h
     this.camera.updateProjectionMatrix()
     for (const m of this.lineMaterials) m.resolution.set(w, h)
+    this.labelsDirty = true
   }
 
   dispose(): void {
@@ -1667,7 +1947,7 @@ export class Viewer {
     this.pinTextures.clear()
     this.notePinTexture.dispose()
     this.userPosTexture?.dispose()
-    this.summitTexture?.dispose()
+    this.labelRoot.remove()
     this.terrain?.geometry.dispose()
     this.detailAbort?.abort()
     this.detailDemAbort?.abort()

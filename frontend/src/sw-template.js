@@ -84,6 +84,22 @@ self.addEventListener('message', (event) => {
       }),
     )
   }
+  if (event.data?.type === 'WARM_ASSET' && typeof event.data.url === 'string') {
+    event.waitUntil(
+      (async () => {
+        try {
+          const url = new URL(event.data.url, self.location.href)
+          if (url.origin !== self.location.origin || !isTerrainData(url)) return
+          const cache = await caches.open(DATA_CACHE)
+          if (await cache.match(url.href)) return
+          const res = await fetch(url.href)
+          if (res.ok) await cache.put(url.href, res)
+        } catch {
+          /* offline or transient failure - ignore */
+        }
+      })(),
+    )
+  }
 })
 
 /** Immutable by construction: area ids are a hash of the request parameters,
@@ -99,9 +115,13 @@ function isTerrainData(url) {
   // Pre-baked tiles are content-addressed and immutable. (The manifest,
   // index.json, is not - the fetch handler intercepts it before this check.)
   if (PREBAKE_ORIGIN && url.origin === PREBAKE_ORIGIN) return true
-  // Only fetched when the user exports; runtime-cached so exports keep
-  // working offline once they have been used at least once.
-  return url.origin === self.location.origin && url.pathname.endsWith('/standalone-viewer.js')
+  // Large runtime assets fetched on demand: runtime-cached in the stable data
+  // cache so exports, search, and landmark labels work offline once fetched.
+  return (
+    url.origin === self.location.origin &&
+    (url.pathname.endsWith('/standalone-viewer.js') ||
+      url.pathname.endsWith('/gnis_terrain.tsv.gz'))
+  )
 }
 
 async function cacheFirst(request, cacheName) {
@@ -109,7 +129,27 @@ async function cacheFirst(request, cacheName) {
   const hit = await cache.match(request)
   if (hit) return hit
   const res = await fetch(request)
-  if (res.ok) cache.put(request, res.clone()).catch(() => undefined)
+  if (res.ok) {
+    cache
+      .put(request, res.clone())
+      .then(async () => {
+        // When a revised standalone viewer bundle lands, drop older cached
+        // revisions of the same path so stale bundles do not pile up.
+        const url = new URL(request.url)
+        if (url.origin === self.location.origin && url.pathname.endsWith('/standalone-viewer.js')) {
+          const keys = await cache.keys()
+          await Promise.all(
+            keys
+              .filter((k) => {
+                const ku = new URL(k.url)
+                return ku.origin === url.origin && ku.pathname === url.pathname && k.url !== request.url
+              })
+              .map((k) => cache.delete(k)),
+          )
+        }
+      })
+      .catch(() => undefined)
+  }
   return res
 }
 

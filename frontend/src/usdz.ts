@@ -3,8 +3,8 @@ import { textureUrl } from './direct/usgs'
 import { buildTerrainGeometry, Heightfield, projectTrackSegment } from './geo'
 import { makeSummitTexture, SUMMIT_ASPECT } from './pins'
 import { downsampleHeightfield } from './standalone/codec'
-import type { AreaMeta, BaseLayer, CustomLayer, Overlay } from './types'
-import type { SummitInfo } from './viewer'
+import type { AreaMeta, BaseLayer, CustomLayer, LabelVisibility, Landmark, Overlay } from './types'
+import { fmtElev, type Units } from './units'
 
 // AR Quick Look budget: USDA is stored-uncompressed ASCII, so geometry cost
 // dominates. 320^2 verts is ~14 MB of text - detailed but AirDrop-friendly.
@@ -160,7 +160,9 @@ export async function exportUsdz(opts: {
   textures: { topo: string; imagery: string } | null
   customLayers: CustomLayer[]
   exaggeration: number
-  summit: SummitInfo | null
+  landmarks: Landmark[]
+  labels: LabelVisibility
+  units: Units
 }): Promise<void> {
   const exag = opts.exaggeration
   const fullHf = new Heightfield(opts.meta, opts.heights)
@@ -219,12 +221,41 @@ export async function exportUsdz(opts: {
     root.add(stem, head)
   }
 
-  // Summit chip: the same canvas art as the in-app benchmark, on a pair of
-  // opposed quads (the exporter warns on DoubleSide materials)
-  if (opts.summit) {
-    const sc = hfDs.sceneFromLonLat(opts.summit.lon, opts.summit.lat)
-    if (sc) {
-      const chipTex = makeSummitTexture(opts.summit.label, opts.summit.name)
+  // Landmark chips: filter by active class toggles, keep primary first if
+  // enabled, and greedily take up to 6 spaced by 8% of the tile width so AR
+  // Quick Look billboards never intersect on the 35 cm tabletop model. Each
+  // chip anchors on the downsampled mesh surface while displaying the full-res
+  // elevation text.
+  const enabledLandmarks = opts.landmarks.filter((lm) =>
+    lm.kind === 'summit' ? opts.labels.peaks : opts.labels.passes,
+  )
+  const orderedLandmarks = [
+    ...enabledLandmarks.filter((lm) => lm.primary),
+    ...enabledLandmarks.filter((lm) => !lm.primary),
+  ]
+  const minSpacing2 = (ds.meta.ground_size_m * 0.08) ** 2
+  const chosen: { lm: Landmark; x: number; z: number }[] = []
+  for (const lm of orderedLandmarks) {
+    if (chosen.length >= 6) break
+    const sc = hfDs.sceneFromLonLat(lm.lon, lm.lat)
+    if (!sc) continue
+    const [x, z] = sc
+    if (chosen.some((c) => (x - c.x) ** 2 + (z - c.z) ** 2 < minSpacing2)) continue
+    chosen.push({ lm, x, z })
+  }
+
+  if (chosen.length > 0) {
+    const s = pinH * 0.85
+    const front = new THREE.PlaneGeometry(s * SUMMIT_ASPECT, s)
+    front.translate(0, s / 2, 0)
+    const back = front.clone()
+    back.rotateY(Math.PI)
+    const uvs = back.getAttribute('uv') as THREE.BufferAttribute
+    for (let i = 0; i < uvs.count; i++) uvs.setX(i, 1 - uvs.getX(i))
+    disposables.push(front, back)
+
+    for (const { lm, x, z } of chosen) {
+      const chipTex = makeSummitTexture(fmtElev(lm.elev, opts.units), lm.name, lm.kind)
       chipTex.colorSpace = THREE.SRGBColorSpace
       const chipMat = new THREE.MeshStandardMaterial({
         map: chipTex,
@@ -232,18 +263,11 @@ export async function exportUsdz(opts: {
         roughness: 1,
         metalness: 0,
       })
-      const s = pinH * 0.85
-      const front = new THREE.PlaneGeometry(s * SUMMIT_ASPECT, s)
-      front.translate(0, s / 2, 0)
-      const back = front.clone()
-      back.rotateY(Math.PI)
-      const uvs = back.getAttribute('uv') as THREE.BufferAttribute
-      for (let i = 0; i < uvs.count; i++) uvs.setX(i, 1 - uvs.getX(i))
-      disposables.push(chipTex, chipMat, front, back)
-      const y = elevToY(opts.summit.elev)
+      disposables.push(chipTex, chipMat)
+      const y = elevToY(hfDs.heightAt(x, z))
       for (const geom of [front, back]) {
         const quad = new THREE.Mesh(geom, chipMat)
-        quad.position.set(sc[0], y, sc[1])
+        quad.position.set(x, y, z)
         root.add(quad)
       }
     }

@@ -70,6 +70,27 @@ export interface CustomLayer {
 
 export type BaseLayer = 'shaded' | 'topo' | 'imagery' | `custom:${string}`
 
+export type LandmarkKind = 'summit' | 'pass'
+
+export interface Landmark {
+  id: string
+  name: string
+  kind: LandmarkKind
+  lon: number
+  lat: number
+  /** Meters above sea level, sampled from the loaded Heightfield */
+  elev: number
+  /** True only for the explicitly searched/selected peak or pass */
+  primary?: boolean
+  /** Higher wins screen-space collision culling */
+  priority: number
+}
+
+export interface LabelVisibility {
+  peaks: boolean
+  passes: boolean
+}
+
 export interface ProjectFile {
   version: 1
   area: {
@@ -78,6 +99,8 @@ export interface ProjectFile {
     radius_km: number
     size: number
     name: string | null
+    isPeak?: boolean
+    primaryKind?: LandmarkKind | null
   }
   layer: BaseLayer
   exaggeration: number

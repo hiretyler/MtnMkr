@@ -19,6 +19,13 @@ export interface GazetteerHit {
   type: string
 }
 
+export interface GazetteerFeature {
+  name: string
+  cls: 'Summit' | 'Gap'
+  lat: number
+  lon: number
+}
+
 const CLASS_RANK: Record<string, number> = {
   Summit: 0, Range: 1, Gap: 2, Ridge: 3, Pillar: 4,
   Glacier: 5, Crater: 6, Arch: 7, Cliff: 8, Basin: 9,
@@ -52,7 +59,7 @@ export function isLoaded(): boolean {
 async function load(url: string): Promise<Row[]> {
   if (rows) return rows
   if (loading) return loading
-  loading = (async () => {
+  const p = (async () => {
     const res = await fetch(url)
     if (!res.ok) throw new Error(`Gazetteer fetch failed (${res.status})`)
 
@@ -88,7 +95,31 @@ async function load(url: string): Promise<Row[]> {
     rows = out
     return out
   })()
-  return loading
+  loading = p
+  try {
+    return await p
+  } catch (err) {
+    if (loading === p) loading = null
+    throw err
+  }
+}
+
+/** Return all gazetteer features of the requested classes inside a lat/lon box. */
+export async function featuresInBounds(
+  bounds: { minLat: number; maxLat: number; minLon: number; maxLon: number },
+  url: string,
+  classes: readonly ('Summit' | 'Gap')[] = ['Summit', 'Gap'],
+): Promise<GazetteerFeature[]> {
+  const all = await load(url)
+  const want = new Set<string>(classes)
+  const { minLat, maxLat, minLon, maxLon } = bounds
+  const out: GazetteerFeature[] = []
+  for (const r of all) {
+    if (!want.has(r.cls)) continue
+    if (r.lat < minLat || r.lat > maxLat || r.lon < minLon || r.lon > maxLon) continue
+    out.push({ name: r.name, cls: r.cls as 'Summit' | 'Gap', lat: r.lat, lon: r.lon })
+  }
+  return out
 }
 
 /** Lower is better; -1 means no match. Mirrors the Python scorer. */

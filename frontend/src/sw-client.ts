@@ -35,6 +35,41 @@ export function applyUpdate(): void {
   waiting.postMessage({ type: 'SKIP_WAITING' })
 }
 
+const pendingWarm = new Set<string>()
+let warmListening = false
+
+function flushWarm(): void {
+  const ctrl = navigator.serviceWorker?.controller
+  if (!ctrl || pendingWarm.size === 0) return
+  for (const url of pendingWarm) {
+    ctrl.postMessage({ type: 'WARM_ASSET', url })
+  }
+  pendingWarm.clear()
+}
+
+/**
+ * Ask the service worker to cache a same-origin data asset (e.g. the GNIS
+ * gazetteer) in the stable data cache. Queues until the worker claims control
+ * so an initial fetch that completed before SW registration still gets cached.
+ */
+export function warmAsset(url: string): void {
+  if (!('serviceWorker' in navigator)) return
+  if (import.meta.env.DEV) return
+  if (!window.isSecureContext) return
+  const abs = new URL(url, location.href).href
+  const ctrl = navigator.serviceWorker.controller
+  if (ctrl) {
+    ctrl.postMessage({ type: 'WARM_ASSET', url: abs })
+    return
+  }
+  pendingWarm.add(abs)
+  if (!warmListening) {
+    warmListening = true
+    navigator.serviceWorker.addEventListener('controllerchange', flushWarm)
+    void navigator.serviceWorker.ready.then(() => flushWarm()).catch(() => undefined)
+  }
+}
+
 export function clearCachedTerrain(): Promise<void> {
   return new Promise((resolve) => {
     const ctrl = navigator.serviceWorker?.controller
