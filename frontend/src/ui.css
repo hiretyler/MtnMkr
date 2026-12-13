@@ -226,6 +226,12 @@ button.active {
   flex-wrap: wrap;
 }
 
+.btn-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 input[type='text'],
 input:not([type]),
 select,
@@ -844,20 +850,27 @@ input[type='color'] {
   top: 78px;
   right: 12px;
   z-index: 5;
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 2px;
   background: var(--paper);
   border: 1px solid var(--ink);
   box-shadow: 2px 2px 0 rgba(42, 33, 24, 0.25);
-  font-size: 20px;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.here-glyph {
+  font-size: 15px;
   line-height: 1;
 }
 
 .here-btn:hover:not(:disabled) {
   background: var(--paper-raised);
-  color: inherit;
+  color: var(--ink);
 }
 
 .here-btn.has-fix {
@@ -865,10 +878,21 @@ input[type='color'] {
   color: #b0413e;
 }
 
+.here-btn.has-fix:hover:not(:disabled) {
+  background: var(--paper-raised);
+  color: #b0413e;
+}
+
 .here-btn.watching,
 .here-btn.locating {
   background: #b0413e;
   border-color: var(--ink);
+  color: var(--paper-raised);
+}
+
+.here-btn.watching:hover:not(:disabled),
+.here-btn.locating:hover:not(:disabled) {
+  background: #963432;
   color: var(--paper-raised);
 }
 
@@ -884,10 +908,10 @@ input[type='color'] {
 
 .here-panel {
   position: absolute;
-  top: 78px;
-  right: 64px;
+  top: 122px;
+  right: 12px;
   z-index: 40;
-  width: min(320px, calc(100% - 80px));
+  width: min(320px, calc(100% - 24px));
   background: var(--paper);
   border: 1px solid var(--ink);
   box-shadow: 4px 4px 0 rgba(42, 33, 24, 0.25);
@@ -1201,7 +1225,7 @@ input[type='color'] {
   .here-panel {
     right: 8px;
     left: 8px;
-    top: 128px;
+    top: 122px;
     width: auto;
   }
 }

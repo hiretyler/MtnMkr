@@ -947,7 +947,10 @@ export default function App() {
 
   // ---- data imports -----------------------------------------------------
 
-  const addTrackFiles = async (files: FileList | File[]) => {
+  const addTrackFiles = async (
+    files: FileList | File[],
+    opts?: { alwaysFit?: boolean },
+  ) => {
     const allAdded: Overlay[] = []
     for (const file of Array.from(files)) {
       try {
@@ -994,13 +997,14 @@ export default function App() {
     setOverlays((prev) => [...prev, ...allAdded])
     const firstTrack = allAdded.find((o) => o.kind === 'track')
     if (firstTrack) setSelectedId(firstTrack.id)
+    const fallbackName = allAdded[0]?.source
     const curMeta = metaRef.current
-    if (!curMeta) {
-      void fitTerrainToOverlays(allAdded)
+    if (opts?.alwaysFit || !curMeta) {
+      void fitTerrainToOverlays(allAdded, fallbackName)
     } else {
       const cov = overlayCoverage(curMeta, allAdded)
       if (cov.total > 0 && cov.inside === 0) {
-        void fitTerrainToOverlays(allAdded)
+        void fitTerrainToOverlays(allAdded, fallbackName)
       } else if (cov.total > 0 && cov.inside < cov.total) {
         setError('Track extends past this area - click "Fit terrain to track" in the track card to reframe.')
       }
@@ -1067,15 +1071,18 @@ export default function App() {
     }
   }
 
-  const onDrop = (e: React.DragEvent) => {
-    e.preventDefault()
-    const files = Array.from(e.dataTransfer.files)
+  const handleDropFiles = (files: File[], alwaysFitTracks = false) => {
     const tracks = files.filter((f) => /\.(gpx|kml|kmz)$/i.test(f.name))
     const photos = files.filter((f) => /\.(jpe?g|png|webp)$/i.test(f.name))
     const tiffs = files.filter((f) => /\.(tiff?)$/i.test(f.name))
-    if (tracks.length) void addTrackFiles(tracks)
+    if (tracks.length) void addTrackFiles(tracks, { alwaysFit: alwaysFitTracks })
     if (photos.length) void addPhotoFiles(photos)
     if (tiffs.length) void addGeoTiff(tiffs[0])
+  }
+
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault()
+    handleDropFiles(Array.from(e.dataTransfer.files), false)
   }
 
   // ---- project save / load ----------------------------------------------
@@ -1174,7 +1181,7 @@ export default function App() {
   const exportUsdzFile = async () => {
     const hfNow = activeHf
     if (!meta || !center || !hfNow) return
-    setBusy('Building USDZ...')
+    setBusy('Building 3D/AR model (USDZ)...')
     try {
       await exportUsdz({
         meta,
@@ -1431,6 +1438,7 @@ export default function App() {
       : null
 
   const trackInput = useRef<HTMLInputElement>(null)
+  const centerTrackInput = useRef<HTMLInputElement>(null)
   const photoInput = useRef<HTMLInputElement>(null)
   const tiffInput = useRef<HTMLInputElement>(null)
   const projectInput = useRef<HTMLInputElement>(null)
@@ -1595,6 +1603,25 @@ export default function App() {
               </ul>
             )}
           </div>
+          <button
+            type="button"
+            className="gpx-locate-btn"
+            title="Pick or drop a GPX, KML, or KMZ file to build and center the terrain around it"
+            onClick={() => {
+              setPeakIndex(null)
+              setResults([])
+              setSearched(false)
+              centerTrackInput.current?.click()
+            }}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              handleDropFiles(Array.from(e.dataTransfer.files), true)
+            }}
+          >
+            Center on GPX Track
+          </button>
         </section>
 
         {meta && (
@@ -1837,7 +1864,8 @@ export default function App() {
           </a>
           {overlays.length === 0 ? (
             <div className="empty">
-              Drop GPX, KML/KMZ, photos, or a GeoTIFF anywhere on the page.
+              Drop GPX, KML/KMZ, photos, or a GeoTIFF anywhere - a track outside
+              the current area builds new terrain around it.
             </div>
           ) : (
             <ul className="data-list">
@@ -1930,8 +1958,9 @@ export default function App() {
             notes are saved as you go - so a reload with no signal still works.
             On iPhone, use Share &rarr; Add to Home Screen: Safari wipes cached
             data after 7 days without a visit, and home-screen apps are exempt.
-            Tap ◎ once while online to grant location permission - your phone's
-            GPS chip still works offline with no cell signal.
+            Tap "My Position (GPS)" once while online to grant location
+            permission - your phone's GPS chip still works offline with no cell
+            signal.
           </p>
           <div className="offline-stat mono">
             {storage?.usageBytes != null
@@ -1974,14 +2003,28 @@ export default function App() {
             <button onClick={() => projectInput.current?.click()}>Import</button>
           </div>
           <h3>Offline Map Export</h3>
-          <div className="btn-row">
-            <button disabled={!meta} onClick={openExportDialog}>
+          <div className="btn-stack">
+            <button
+              disabled={!meta}
+              onClick={openExportDialog}
+              title="Self-contained interactive 3D map (.html for browsers or .epub for Apple Books)"
+            >
               Export HTML/EPUB
             </button>
-            <button disabled={!meta} onClick={() => void exportUsdzFile()}>
-              Export USDZ
+            <button
+              disabled={!meta}
+              onClick={() => void exportUsdzFile()}
+              title="View-only 3D model (.usdz) for Apple AR Quick Look on iPhone, iPad, and Mac"
+            >
+              Export USDZ (3D/AR)
             </button>
           </div>
+          <p className="offline-note">
+            HTML/EPUB exports an interactive offline map. USDZ exports a
+            view-only 3D model for Apple AR Quick Look (iPhone, iPad, Mac) -
+            opens natively with no app, with the active layer and tracks baked
+            in.
+          </p>
         </section>
 
         <footer className="credits mono">
@@ -2044,6 +2087,7 @@ export default function App() {
           </div>
         </button>
         <button
+          type="button"
           className={
             gpsBusy
               ? 'here-btn locating'
@@ -2053,12 +2097,15 @@ export default function App() {
                   ? 'here-btn has-fix'
                   : 'here-btn'
           }
-          title="My position (GPS)"
-          aria-label="My position"
+          title="Show my position on the map (GPS or manual coordinates)"
+          aria-label="My Position (GPS)"
           aria-expanded={gpsOpen}
           onClick={onHereToggle}
         >
-          ◎
+          <span className="here-glyph" aria-hidden="true">
+            ◎
+          </span>
+          <span>My Position (GPS)</span>
         </button>
         {gpsOpen && (
           <div className="here-panel" role="dialog" aria-label="My position">
@@ -2399,6 +2446,17 @@ export default function App() {
         hidden
         onChange={(e) => {
           if (e.target.files) void addTrackFiles(e.target.files)
+          e.target.value = ''
+        }}
+      />
+      <input
+        ref={centerTrackInput}
+        type="file"
+        accept=".gpx,.kml,.kmz"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files) void addTrackFiles(e.target.files, { alwaysFit: true })
           e.target.value = ''
         }}
       />

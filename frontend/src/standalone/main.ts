@@ -110,7 +110,7 @@ function bootInner(app: HTMLElement): void {
         <button class="compass" title="Face north" aria-label="Face north">
           <div class="rose">${COMPASS_SVG}</div>
         </button>
-        <button class="here-btn" title="Mark my position" aria-label="Mark my position">◎</button>
+        <button class="here-btn" title="Mark my position (GPS or manual coordinates)" aria-label="My Position"><span class="here-glyph" aria-hidden="true">◎</span><span>My Position</span></button>
         <div class="hud mono">Drag to orbit · pinch to zoom · tap terrain to measure</div>
         <button class="toast" hidden=""></button>
         <div class="card" hidden=""></div>
