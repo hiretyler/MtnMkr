@@ -1,14 +1,8 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
-
-function standaloneViewerRev(): string {
-  const file = resolve(__dirname, 'public/standalone-viewer.js')
-  if (!existsSync(file)) return 'dev'
-  return createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 12)
-}
 
 /**
  * Emits dist/sw.js from src/sw-template.js with the real hashed asset names
@@ -25,11 +19,9 @@ function serviceWorker(): Plugin {
     name: 'mtnmkr-service-worker',
     apply: 'build',
     generateBundle(_options, bundle) {
-      const assets = Object.keys(bundle)
-        .filter((f) => /\.(js|css)$/.test(f))
-        // The standalone viewer is 550 kB and only needed when exporting;
-        // it is runtime-cached on first use instead of blocking install.
-        .filter((f) => f !== 'standalone-viewer.js')
+      const assets = Object.keys(bundle).filter((f) => /\.(js|css)$/.test(f))
+      const viewer = assets.find((f) => /^assets\/standalone-viewer-[^/]+\.js$/.test(f))
+      if (!viewer) this.error('Standalone viewer is missing from the build')
       const manifest = ['index.html', ...assets]
       const version = createHash('sha256').update(manifest.join('\n')).digest('hex').slice(0, 12)
 
@@ -38,12 +30,14 @@ function serviceWorker(): Plugin {
       const src = readFileSync(resolve(__dirname, 'src/sw-template.js'), 'utf8')
         .replaceAll('__CACHE_VERSION__', version)
         .replaceAll('__PRECACHE_MANIFEST__', JSON.stringify(manifest, null, 2))
+        .replaceAll('__REQUIRED_VIEWER__', JSON.stringify(viewer))
         .replaceAll('__API_BASE__', process.env.VITE_API_BASE ?? '')
         .replaceAll('__PREBAKE_BASE__', process.env.VITE_PREBAKE_BASE ?? '')
 
       for (const token of [
         '__CACHE_VERSION__',
         '__PRECACHE_MANIFEST__',
+        '__REQUIRED_VIEWER__',
         '__API_BASE__',
         '__PREBAKE_BASE__',
       ]) {
@@ -55,12 +49,8 @@ function serviceWorker(): Plugin {
 }
 
 export default defineConfig({
-  // Set MTNMKR_BASE when deploying under a subdirectory, e.g.
-  // MTNMKR_BASE=/mtnmkr/ npm run build  ->  https://example.com/mtnmkr/
+  // MTNMKR_BASE=/mtnmkr/ npm run build serves the app under that path.
   base: process.env.MTNMKR_BASE ?? '/',
-  define: {
-    __STANDALONE_VIEWER_REV__: JSON.stringify(standaloneViewerRev()),
-  },
   plugins: [react(), serviceWorker()],
   server: {
     proxy: {

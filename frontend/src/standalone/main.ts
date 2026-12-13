@@ -613,7 +613,10 @@ function bootInner(app: HTMLElement): void {
     return true
   }
 
+  let gpsRequest = 0
+
   function clearHere(): void {
+    ++gpsRequest
     const i = overlays.findIndex((o) => o.id === HERE_ID)
     if (i >= 0) overlays.splice(i, 1)
     if (selectedId === HERE_ID) selectedId = null
@@ -644,6 +647,7 @@ function bootInner(app: HTMLElement): void {
       hereMsg.textContent = 'Could not read that. Try "40.2548, -105.6162".'
       return
     }
+    ++gpsRequest
     if (!setHere(parsed.lon, parsed.lat)) {
       hereMsg.textContent = 'That point is outside this map.'
       return
@@ -662,9 +666,11 @@ function bootInner(app: HTMLElement): void {
   if (window.isSecureContext && navigator.geolocation) {
     hereGps.hidden = false
     hereGps.addEventListener('click', () => {
+      const request = ++gpsRequest
       hereMsg.textContent = 'Locating…'
       navigator.geolocation.getCurrentPosition(
         (pos) => {
+          if (request !== gpsRequest) return
           if (setHere(pos.coords.longitude, pos.coords.latitude)) {
             hereMsg.textContent = ''
             herePanel.hidden = true
@@ -673,6 +679,7 @@ function bootInner(app: HTMLElement): void {
           }
         },
         (err) => {
+          if (request !== gpsRequest) return
           hereMsg.textContent = `GPS unavailable (${err.message}).`
         },
         { enableHighAccuracy: true, timeout: 30000, maximumAge: 10000 },

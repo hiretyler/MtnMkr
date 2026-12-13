@@ -530,7 +530,7 @@ export function parseLatLon(input: string): { lat: number; lon: number } | null 
     let val = Math.abs(d) + (min ? parseFloat(min) / 60 : 0) + (sec ? parseFloat(sec) / 3600 : 0)
     if (min !== undefined && parseFloat(min) >= 60) return null
     if (sec !== undefined && parseFloat(sec) >= 60) return null
-    if (d < 0) val = -val
+    if (deg.startsWith('-')) val = -val
     return { val, hemi }
   }
 
@@ -543,9 +543,14 @@ export function parseLatLon(input: string): { lat: number; lon: number } | null 
 
   let lat: number
   let lon: number
-  const aIsLon = a.hemi === 'E' || a.hemi === 'W'
-  const bIsLat = b.hemi === 'N' || b.hemi === 'S'
-  if (aIsLon || bIsLat) {
+  const axis = (hemi: string | null) => {
+    if (!hemi) return null
+    return hemi === 'E' || hemi === 'W' ? 'lon' : 'lat'
+  }
+  const aAxis = axis(a.hemi)
+  const bAxis = axis(b.hemi)
+  if (aAxis && aAxis === bAxis) return null
+  if (aAxis === 'lon' || bAxis === 'lat') {
     // Written lon-first ("105W 40N"); rare, but unambiguous when labelled
     lon = apply(a)
     lat = apply(b)
@@ -676,6 +681,7 @@ export interface TrackFrame {
   spanEWKm: number
   spanNSKm: number
   clipped: boolean
+  crossesAntimeridian: boolean
 }
 
 function collectOverlayCoords(overlays: Overlay[]): [number, number][] {
@@ -715,17 +721,28 @@ export function frameOverlays(
   let maxLat = -Infinity
   let minLon = Infinity
   let maxLon = -Infinity
+  let minWrappedLon = Infinity
+  let maxWrappedLon = -Infinity
   for (const [lon, lat] of pts) {
     if (lat < minLat) minLat = lat
     if (lat > maxLat) maxLat = lat
     if (lon < minLon) minLon = lon
     if (lon > maxLon) maxLon = lon
+    const wrapped = lon < 0 ? lon + 360 : lon
+    minWrappedLon = Math.min(minWrappedLon, wrapped)
+    maxWrappedLon = Math.max(maxWrappedLon, wrapped)
   }
   const lat = (minLat + maxLat) / 2
-  const lon = (minLon + maxLon) / 2
+  const spanLon = maxLon - minLon
+  const wrappedSpan = maxWrappedLon - minWrappedLon
+  const crossesAntimeridian = spanLon > 180 && wrappedSpan < spanLon
+  const midLon = crossesAntimeridian
+    ? (minWrappedLon + maxWrappedLon) / 2
+    : (minLon + maxLon) / 2
+  const lon = midLon > 180 ? midLon - 360 : midLon
   const cosLat = Math.max(Math.cos((lat * Math.PI) / 180), 0.01)
   const spanNSKm = (((maxLat - minLat) * Math.PI) / 180) * (R / 1000)
-  const spanEWKm = (((maxLon - minLon) * Math.PI) / 180) * (R / 1000) * cosLat
+  const spanEWKm = (((crossesAntimeridian ? wrappedSpan : spanLon) * Math.PI) / 180) * (R / 1000) * cosLat
   const halfMaxKm = Math.max(spanNSKm, spanEWKm) / 2
   const padded = Math.max(halfMaxKm * 1.25, halfMaxKm + 0.5)
   const stepped = Math.max(minRadiusKm, Math.ceil(padded * 2) / 2)
@@ -736,6 +753,7 @@ export function frameOverlays(
     spanEWKm,
     spanNSKm,
     clipped: halfMaxKm > maxRadiusKm,
+    crossesAntimeridian,
   }
 }
 

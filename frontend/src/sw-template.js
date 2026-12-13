@@ -19,6 +19,7 @@
 
 const VERSION = '__CACHE_VERSION__'
 const SHELL_FILES = __PRECACHE_MANIFEST__
+const REQUIRED_VIEWER = __REQUIRED_VIEWER__
 // Empty for same-origin; an absolute origin when the API is hosted apart from
 // the static frontend. Terrain from that origin still has to be cacheable, so
 // it is matched explicitly rather than by the same-origin check below.
@@ -45,11 +46,12 @@ const DATA_CACHE = 'mtnmkr-data-v1'
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(SHELL_CACHE).then((cache) =>
-      // Individually, so one 404 cannot fail the whole install
       Promise.all(
-        SHELL_FILES.map((url) =>
-          cache.add(new Request(url, { cache: 'reload' })).catch(() => undefined),
-        ),
+        SHELL_FILES.map((url) => {
+          const added = cache.add(new Request(url, { cache: 'reload' }))
+          // An update is export-ready as soon as it can activate.
+          return url === REQUIRED_VIEWER ? added : added.catch(() => undefined)
+        }),
       ),
     ),
   )
@@ -115,13 +117,8 @@ function isTerrainData(url) {
   // Pre-baked tiles are content-addressed and immutable. (The manifest,
   // index.json, is not - the fetch handler intercepts it before this check.)
   if (PREBAKE_ORIGIN && url.origin === PREBAKE_ORIGIN) return true
-  // Large runtime assets fetched on demand: runtime-cached in the stable data
-  // cache so exports, search, and landmark labels work offline once fetched.
-  return (
-    url.origin === self.location.origin &&
-    (url.pathname.endsWith('/standalone-viewer.js') ||
-      url.pathname.endsWith('/gnis_terrain.tsv.gz'))
-  )
+  // The GNIS gazetteer is cached on demand for offline search and labels.
+  return url.origin === self.location.origin && url.pathname.endsWith('/gnis_terrain.tsv.gz')
 }
 
 async function cacheFirst(request, cacheName) {
@@ -129,27 +126,7 @@ async function cacheFirst(request, cacheName) {
   const hit = await cache.match(request)
   if (hit) return hit
   const res = await fetch(request)
-  if (res.ok) {
-    cache
-      .put(request, res.clone())
-      .then(async () => {
-        // When a revised standalone viewer bundle lands, drop older cached
-        // revisions of the same path so stale bundles do not pile up.
-        const url = new URL(request.url)
-        if (url.origin === self.location.origin && url.pathname.endsWith('/standalone-viewer.js')) {
-          const keys = await cache.keys()
-          await Promise.all(
-            keys
-              .filter((k) => {
-                const ku = new URL(k.url)
-                return ku.origin === url.origin && ku.pathname === url.pathname && k.url !== request.url
-              })
-              .map((k) => cache.delete(k)),
-          )
-        }
-      })
-      .catch(() => undefined)
-  }
+  if (res.ok) cache.put(request, res.clone()).catch(() => undefined)
   return res
 }
 

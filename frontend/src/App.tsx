@@ -34,6 +34,7 @@ import {
   clearSession,
   loadSession,
   requestPersistence,
+  saveImportedOverlays,
   saveSession,
   storageInfo,
   type StorageInfo,
@@ -238,6 +239,7 @@ export default function App() {
   const [gpsInput, setGpsInput] = useState('')
   const [gpsMsg, setGpsMsg] = useState<string | null>(null)
   const watchIdRef = useRef<number | null>(null)
+  const gpsRequestRef = useRef(0)
   const canGps =
     typeof navigator !== 'undefined' && 'geolocation' in navigator && window.isSecureContext
 
@@ -458,6 +460,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      ++gpsRequestRef.current
       if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchIdRef.current)
         watchIdRef.current = null
@@ -589,6 +592,7 @@ export default function App() {
         })
         lastHashRef.current = hash
         location.hash = hash
+        return true
       } catch (e) {
         if (reqId !== areaReqRef.current) return
         showError(e)
@@ -657,20 +661,27 @@ export default function App() {
     async (targetOverlays: Overlay[], fallbackName?: string) => {
       const frame = frameOverlays(targetOverlays)
       if (!frame) return
+      if (frame.crossesAntimeridian) {
+        setError(
+          'This route crosses the antimeridian. Split it at 180° longitude to build terrain for either side.',
+        )
+        return
+      }
       const firstTrack = targetOverlays.find((o) => o.kind === 'track')
       const rawName = firstTrack?.name ?? fallbackName ?? null
       const label = rawName ? stripTrackExt(rawName) : null
-      await loadAreaAt(frame.lat, frame.lon, label, frame.radiusKm, sizeRef.current, {
+      const loaded = await loadAreaAt(frame.lat, frame.lon, label, frame.radiusKm, sizeRef.current, {
         isPeak: false,
         primaryKind: null,
         skipPrebake: true,
       })
-      if (frame.clipped) {
+      if (loaded && frame.clipped) {
         const u = unitsRef.current
         setError(
           `Route spans ${fmtDistKm(frame.spanEWKm, u)} x ${fmtDistKm(frame.spanNSKm, u)} - exceeds the ${fmtDistKm(30, u)} tile limit, so outer ends are clipped. Trim a section in GPXkit to see full detail.`,
         )
       }
+      return loaded
     },
     [loadAreaAt],
   )
@@ -679,22 +690,50 @@ export default function App() {
   const lastHashRef = useRef('')
   // Suppresses the persistence write until the restore pass has run, so an
   // empty initial state cannot clobber a saved session before it loads.
-  const restored = useRef(false)
-  const consumeGpxkitHandoff = useCallback((): Overlay[] => {
-    const p = new URLSearchParams(location.hash.slice(1))
-    if (p.get('import') !== 'gpxkit') return []
+  const [restored, setRestored] = useState(false)
+  const importingHandoff = useRef(false)
+  const consumeGpxkitHandoff = useCallback(async (): Promise<Overlay[]> => {
+    const hash = location.hash
+    const params = new URLSearchParams(hash.slice(1))
+    if (params.get('import') !== 'gpxkit' || importingHandoff.current) return []
+    const key = 'gpxkit:handoff'
+    const clearImportFlag = () => {
+      if (location.hash !== hash) return
+      params.delete('import')
+      const remaining = params.toString()
+      history.replaceState(
+        history.state,
+        '',
+        remaining ? `#${remaining}` : location.pathname + location.search,
+      )
+    }
+    importingHandoff.current = true
     try {
-      const raw = localStorage.getItem('gpxkit:handoff')
-      if (!raw) return []
-      localStorage.removeItem('gpxkit:handoff')
+      const raw = localStorage.getItem(key)
+      if (!raw) {
+        clearImportFlag()
+        throw new Error('No handoff was found. Send the route from GPXkit again.')
+      }
       const payload = JSON.parse(raw) as { name?: string; gpx?: string; ts?: number }
-      if (!payload?.gpx || (payload.ts && Date.now() - payload.ts > 10 * 60 * 1000)) return []
-      const fileName = payload.name || 'gpxkit.gpx'
+      if (!payload || typeof payload.gpx !== 'string' || !payload.gpx.trim()) {
+        throw new Error('The handoff contains no GPX data. Send the route from GPXkit again.')
+      }
+      if (typeof payload.ts === 'number' && Date.now() - payload.ts > 10 * 60 * 1000) {
+        clearImportFlag()
+        throw new Error('The handoff expired. Send the route from GPXkit again.')
+      }
+      const fileName =
+        typeof payload.name === 'string' && payload.name.trim() ? payload.name : 'gpxkit.gpx'
       const parsed = parseGpx(payload.gpx)
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))
+      const fingerprint = Array.from(new Uint8Array(digest), (byte) =>
+        byte.toString(16).padStart(2, '0'),
+      ).join('')
+      // Stable ids make a retry after the IndexedDB commit safe.
       const added: Overlay[] = []
       for (const t of parsed.tracks) {
         added.push({
-          id: uid(),
+          id: `gpxkit-${fingerprint}-${added.length}`,
           kind: 'track',
           name: t.name === 'GPX track' ? fileName : t.name,
           color: TRACK_COLORS[trackCount.current++ % TRACK_COLORS.length],
@@ -705,7 +744,7 @@ export default function App() {
       }
       for (const pt of parsed.points) {
         added.push({
-          id: uid(),
+          id: `gpxkit-${fingerprint}-${added.length}`,
           kind: 'note',
           name: pt.name,
           visible: true,
@@ -715,15 +754,26 @@ export default function App() {
           source: fileName,
         } satisfies NoteOverlay)
       }
-      if (added.length > 0) {
-        setOverlays((prev) => [...prev, ...added])
-        const firstTrack = added.find((o) => o.kind === 'track')
-        if (firstTrack) setSelectedId(firstTrack.id)
+      if (added.length === 0) throw new Error('No tracks or waypoints were found in the handoff.')
+      try {
+        await saveImportedOverlays(added, unitsRef.current)
+      } catch {
+        throw new Error('Could not save the route. Reopen the GPXkit handoff to retry.')
       }
+      setOverlays((prev) => {
+        const ids = new Set(prev.map((overlay) => overlay.id))
+        return [...prev, ...added.filter((overlay) => !ids.has(overlay.id))]
+      })
+      const firstTrack = added.find((o) => o.kind === 'track')
+      if (firstTrack) setSelectedId(firstTrack.id)
+      if (localStorage.getItem(key) === raw) localStorage.removeItem(key)
+      clearImportFlag()
       return added
     } catch (e) {
       showError(`GPXkit import: ${e instanceof Error ? e.message : e}`)
       return []
+    } finally {
+      importingHandoff.current = false
     }
   }, [showError])
 
@@ -753,7 +803,7 @@ export default function App() {
       }
       const parsedHash = parseAreaHash(location.hash)
       const hasHash = parsedHash !== null
-      const gpxkitAdded = consumeGpxkitHandoff()
+      const gpxkitAdded = await consumeGpxkitHandoff()
       // The saved meta is reusable when the hash points at the same area (or
       // there is no hash at all) - that is the case that has to work offline.
       // The hash (like the saved area) names the summit the user was looking
@@ -769,9 +819,11 @@ export default function App() {
             saved.meta.radius_km === parsedHash.radius &&
             saved.meta.size === parsedHash.size))
 
-      if (!hasHash && gpxkitAdded.length > 0) {
-        await fitTerrainToOverlays(gpxkitAdded)
-      } else if (saved?.meta && sameArea) {
+      if (!hasHash && gpxkitAdded.length > 0 && await fitTerrainToOverlays(gpxkitAdded)) {
+        setRestored(true)
+        return
+      }
+      if (saved?.meta && sameArea) {
         if (parsedHash) {
           const savedKind = resolvePrimaryKind({
             primaryKind: saved.area?.primaryKind,
@@ -812,15 +864,16 @@ export default function App() {
       } else if (hasHash) {
         await loadFromHash()
       }
-      restored.current = true
+      setRestored(true)
     })()
   }, [consumeGpxkitHandoff, fitTerrainToOverlays, loadFromHash, restoreArea])
 
   // Persist the session. Debounced because overlay edits fire on every drag
   // of a marker-size slider, and photos make each write non-trivial.
   useEffect(() => {
-    if (!restored.current) return
+    if (!restored) return
     const t = window.setTimeout(() => {
+      if (importingHandoff.current) return
       void saveSession({
         area: center
           ? {
@@ -841,7 +894,7 @@ export default function App() {
       })
     }, 600)
     return () => window.clearTimeout(t)
-  }, [center, meta, radiusKm, size, layer, exag, overlays, units])
+  }, [restored, center, meta, radiusKm, size, layer, exag, overlays, units])
 
   // Offline status, storage headroom, and the update prompt
   useEffect(() => {
@@ -866,10 +919,16 @@ export default function App() {
   // Editing the hash by hand (or following an in-page link) rebuilds the
   // terrain; our own hash writes in loadAreaAt are ignored via lastHashRef
   useEffect(() => {
-    const onHash = () => {
+    const onHash = async () => {
       if (location.hash.slice(1) === lastHashRef.current) return
-      const parsed = parseAreaHash(location.hash)
-      const gpxkitAdded = consumeGpxkitHandoff()
+      const hash = location.hash
+      const parsed = parseAreaHash(hash)
+      const isHandoff = new URLSearchParams(hash.slice(1)).get('import') === 'gpxkit'
+      const gpxkitAdded = isHandoff ? await consumeGpxkitHandoff() : []
+      const withoutImport = new URLSearchParams(hash.slice(1))
+      withoutImport.delete('import')
+      const cleanedHash = withoutImport.size ? `#${withoutImport}` : ''
+      if (isHandoff && location.hash !== hash && location.hash !== cleanedHash) return
       if (parsed) {
         const curMeta = metaRef.current
         const curCenter = centerRef.current
@@ -1205,12 +1264,14 @@ export default function App() {
 
   // ---- my position (offline GPS + manual fallback) ----------------------
 
-  const stopWatchGps = useCallback(() => {
+  const cancelGps = useCallback(() => {
+    ++gpsRequestRef.current
     if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
       navigator.geolocation.clearWatch(watchIdRef.current)
       watchIdRef.current = null
     }
     setGpsWatching(false)
+    setGpsBusy(false)
   }, [])
 
   const applyGeoPosition = useCallback((pos: GeolocationPosition) => {
@@ -1234,40 +1295,50 @@ export default function App() {
       setGpsMsg('Browser GPS needs an HTTPS connection - paste coordinates below instead.')
       return
     }
+    cancelGps()
+    const request = gpsRequestRef.current
     setGpsBusy(true)
     setGpsMsg(null)
     navigator.geolocation.getCurrentPosition(
-      applyGeoPosition,
+      (pos) => {
+        if (request === gpsRequestRef.current) applyGeoPosition(pos)
+      },
       (err) => {
+        if (request !== gpsRequestRef.current) return
         setGpsBusy(false)
         setGpsMsg(formatGpsError(err))
       },
       { enableHighAccuracy: true, timeout: 30000, maximumAge: 10000 },
     )
-  }, [applyGeoPosition, canGps])
+  }, [applyGeoPosition, canGps, cancelGps])
 
   const toggleWatchGps = useCallback(() => {
     if (watchIdRef.current !== null) {
-      stopWatchGps()
+      cancelGps()
+      setGpsMsg(null)
       return
     }
     if (!canGps) {
       setGpsMsg('Browser GPS needs an HTTPS connection - paste coordinates below instead.')
       return
     }
+    const request = ++gpsRequestRef.current
     setGpsBusy(true)
     setGpsMsg(null)
     setGpsWatching(true)
     watchIdRef.current = navigator.geolocation.watchPosition(
-      applyGeoPosition,
+      (pos) => {
+        if (request === gpsRequestRef.current) applyGeoPosition(pos)
+      },
       (err) => {
+        if (request !== gpsRequestRef.current) return
         setGpsBusy(false)
         setGpsMsg(formatGpsError(err))
-        if (err.code === err.PERMISSION_DENIED) stopWatchGps()
+        if (err.code === err.PERMISSION_DENIED) cancelGps()
       },
       { enableHighAccuracy: true, timeout: 30000, maximumAge: 5000 },
     )
-  }, [applyGeoPosition, canGps, stopWatchGps])
+  }, [applyGeoPosition, canGps, cancelGps])
 
   const commitManualHere = useCallback(() => {
     if (!gpsInput.trim()) return
@@ -1276,8 +1347,7 @@ export default function App() {
       setGpsMsg('Could not read that. Try "40.2548, -105.6162" or DMS.')
       return
     }
-    stopWatchGps()
-    setGpsBusy(false)
+    cancelGps()
     setGpsMsg(null)
     setGpsFix({
       lat: parsed.lat,
@@ -1287,15 +1357,14 @@ export default function App() {
       timestamp: Date.now(),
       source: 'manual',
     })
-  }, [gpsInput, stopWatchGps])
+  }, [gpsInput, cancelGps])
 
   const clearGps = useCallback(() => {
-    stopWatchGps()
-    setGpsBusy(false)
+    cancelGps()
     setGpsFix(null)
     setGpsMsg(null)
     setGpsInput('')
-  }, [stopWatchGps])
+  }, [cancelGps])
 
   const onHereToggle = () => {
     if (!gpsOpen) {

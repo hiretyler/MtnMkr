@@ -62,9 +62,10 @@ async function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBReq
   const db = await open()
   try {
     return await new Promise<T>((resolve, reject) => {
-      const req = fn(db.transaction(STORE, mode).objectStore(STORE))
-      req.onsuccess = () => resolve(req.result)
-      req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'))
+      const transaction = db.transaction(STORE, mode)
+      const req = fn(transaction.objectStore(STORE))
+      transaction.oncomplete = () => resolve(req.result)
+      transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB transaction aborted'))
     })
   } finally {
     db.close()
@@ -89,6 +90,30 @@ export async function saveSession(state: Omit<SavedSession, 'savedAt'>): Promise
   } catch {
     /* quota exceeded or storage denied - keep running in memory */
   }
+}
+
+/** Append an import atomically before giving up its source payload. */
+export async function saveImportedOverlays(overlays: Overlay[], units: Units): Promise<void> {
+  await tx('readwrite', (store) => {
+    const req = store.get(KEY) as IDBRequest<SavedSession | undefined>
+    req.addEventListener('success', () => {
+      const saved = req.result
+      const existing = saved?.overlays ?? []
+      const ids = new Set(existing.map((overlay) => overlay.id))
+      const state: SavedSession = {
+        area: null,
+        meta: null,
+        layer: 'shaded',
+        exaggeration: 1,
+        units,
+        ...saved,
+        overlays: [...existing, ...overlays.filter((overlay) => !ids.has(overlay.id))],
+        savedAt: new Date().toISOString(),
+      }
+      store.put(state, KEY)
+    })
+    return req
+  })
 }
 
 export async function clearSession(): Promise<void> {

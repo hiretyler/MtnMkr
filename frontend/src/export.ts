@@ -1,3 +1,4 @@
+import standaloneViewerUrl from '../.standalone/standalone-viewer.js?url'
 import { textureUrl } from './direct/usgs'
 import { downsampleHeightfield, encodeHeights } from './standalone/codec'
 import { PAYLOAD_SCRIPT_ID, type PayloadLayer, type StandalonePayload } from './standalone/payload'
@@ -222,15 +223,8 @@ export async function composeStandalone(
     attribution: credit.join(' · '),
   }
 
-  // 6. Viewer bundle. Versioned with a content hash so the service worker's
-  // stable data cache serves the matching runtime after an app deploy. In dev
-  // an unbuilt bundle falls through to the SPA index (HTML), which would
-  // silently export a broken page - catch it.
-  const rev =
-    typeof __STANDALONE_VIEWER_REV__ === 'string' && __STANDALONE_VIEWER_REV__
-      ? `?v=${__STANDALONE_VIEWER_REV__}`
-      : ''
-  const res = await fetch(`${import.meta.env.BASE_URL}standalone-viewer.js${rev}`)
+  // The production build and service worker use the same content-hashed viewer.
+  const res = await fetch(standaloneViewerUrl)
   const bundle = res.ok ? await res.text() : ''
   if (!res.ok || bundle.trimStart().startsWith('<')) {
     throw new Error('Standalone viewer bundle missing - run npm run build:standalone')
