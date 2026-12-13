@@ -969,6 +969,15 @@ input[type='color'] {
   gap: 6px;
 }
 
+.here-manual-label {
+  font-family: 'Barlow Semi Condensed', sans-serif;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--ink-soft);
+}
+
 .here-manual-row {
   display: flex;
   gap: 6px;

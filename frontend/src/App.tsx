@@ -1270,6 +1270,7 @@ export default function App() {
   }, [applyGeoPosition, canGps, stopWatchGps])
 
   const commitManualHere = useCallback(() => {
+    if (!gpsInput.trim()) return
     const parsed = parseLatLon(gpsInput)
     if (!parsed) {
       setGpsMsg('Could not read that. Try "40.2548, -105.6162" or DMS.')
@@ -2141,7 +2142,11 @@ export default function App() {
                   </div>
                 )}
                 {meta ? (
-                  !gpsInBounds && <div className="here-stat-muted">Outside this map</div>
+                  gpsInBounds ? (
+                    <div className="here-stat-muted">Marked on map</div>
+                  ) : (
+                    <div className="here-stat-muted">Outside this map</div>
+                  )
                 ) : (
                   <div className="here-stat-muted">No terrain loaded</div>
                 )}
@@ -2172,6 +2177,7 @@ export default function App() {
                 <button
                   onClick={() => {
                     viewerRef.current?.focusLonLat(gpsFix.lon, gpsFix.lat)
+                    setGpsOpen(false)
                   }}
                 >
                   Center
@@ -2180,6 +2186,7 @@ export default function App() {
               {gpsFix && !gpsInBounds && !offline && (
                 <button
                   onClick={() => {
+                    setGpsOpen(false)
                     void loadAreaAt(gpsFix.lat, gpsFix.lon, null, undefined, undefined, {
                       isPeak: false,
                       primaryKind: null,
@@ -2193,18 +2200,30 @@ export default function App() {
               {gpsFix && <button onClick={clearGps}>Clear</button>}
             </div>
             <div className="here-manual">
+              <label className="here-manual-label" htmlFor="here-manual-input">
+                Or enter coordinates manually
+              </label>
               <div className="here-manual-row">
                 <input
+                  id="here-manual-input"
                   type="text"
                   value={gpsInput}
-                  onChange={(e) => setGpsInput(e.target.value)}
+                  onChange={(e) => {
+                    setGpsInput(e.target.value)
+                    if (gpsMsg) setGpsMsg(null)
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') commitManualHere()
                   }}
                   placeholder="40.2548, -105.6162"
-                  aria-label="Manual coordinates"
                 />
-                <button onClick={commitManualHere}>Place</button>
+                <button
+                  type="button"
+                  disabled={!gpsInput.trim()}
+                  onClick={commitManualHere}
+                >
+                  Set
+                </button>
               </div>
             </div>
             {gpsMsg && <div className="here-msg mono">{gpsMsg}</div>}
