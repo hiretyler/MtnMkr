@@ -24,6 +24,7 @@ html,
 body,
 #root {
   height: 100%;
+  height: 100dvh;
   margin: 0;
 }
 
@@ -90,7 +91,7 @@ textarea {
   position: absolute;
   top: 12px;
   left: 12px;
-  z-index: 5;
+  z-index: 10;
   width: 30px;
   height: 30px;
   background: var(--paper);
@@ -129,7 +130,8 @@ textarea {
   margin-bottom: 4px;
 }
 
-.panel h2 {
+.panel h2,
+.mobile-sheet h2 {
   font-family: 'Barlow Semi Condensed', sans-serif;
   font-size: 11px;
   font-weight: 600;
@@ -162,7 +164,8 @@ textarea {
   margin-bottom: 2px;
 }
 
-.panel h3 {
+.panel h3,
+.mobile-sheet h3 {
   font-family: 'Barlow Semi Condensed', sans-serif;
   font-size: 11px;
   font-weight: 600;
@@ -486,6 +489,12 @@ input[type='color'] {
 
 /* ---- sheet legend ---- */
 
+.sheet-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
 .sheet-name {
   font-family: 'Barlow Semi Condensed', sans-serif;
   font-size: 19px;
@@ -806,6 +815,7 @@ input[type='color'] {
   position: absolute;
   top: 12px;
   right: 12px;
+  z-index: 10;
   width: 58px;
   height: 58px;
   padding: 3px;
@@ -849,7 +859,7 @@ input[type='color'] {
   position: absolute;
   top: 78px;
   right: 12px;
-  z-index: 5;
+  z-index: 10;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1000,6 +1010,7 @@ input[type='color'] {
   position: absolute;
   left: 50%;
   bottom: 10px;
+  z-index: 10;
   transform: translateX(-50%);
   background: var(--paper);
   border: 1px solid var(--ink);
@@ -1012,6 +1023,7 @@ input[type='color'] {
   position: absolute;
   left: 50%;
   top: 42%;
+  z-index: 60;
   transform: translate(-50%, -50%);
   background: var(--paper);
   border: 1px solid var(--ink);
@@ -1049,6 +1061,7 @@ input[type='color'] {
   position: absolute;
   left: 50%;
   top: 14px;
+  z-index: 60;
   transform: translateX(-50%);
   max-width: 70%;
   background: var(--paper);
@@ -1204,37 +1217,376 @@ input[type='color'] {
   min-width: 60px;
 }
 
-/* ---- small screens ---- */
+/* ---- mobile map-first layout ---- */
 
-@media (max-width: 800px) {
-  .app {
-    flex-direction: column;
+.app--mobile {
+  flex-direction: column;
+  height: var(--vvh, 100dvh);
+  --tabbar-h: calc(52px + env(safe-area-inset-bottom));
+}
+
+.app--mobile.app--kb {
+  --tabbar-h: 0px;
+}
+
+.app--mobile input[type='text'],
+.app--mobile input:not([type]),
+.app--mobile select,
+.app--mobile textarea {
+  font-size: 16px;
+}
+
+.mobile-title-pill {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 10;
+  max-width: calc(100% - 86px);
+  padding: 6px 10px;
+  background: rgba(237, 232, 220, 0.94);
+  border: 1px solid var(--ink);
+  border-radius: 2px;
+  box-shadow: 2px 2px 0 rgba(42, 33, 24, 0.25);
+  font-family: 'Barlow Semi Condensed', sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+
+.mobile-title-pill:hover:not(:disabled) {
+  background: var(--paper-raised);
+  color: var(--ink);
+}
+
+.app--mobile .hud {
+  bottom: calc(var(--tabbar-h) + 8px);
+  white-space: normal;
+  text-align: center;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+
+.app--mobile .toast {
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  transform: none;
+  max-width: none;
+}
+
+.app--mobile .here-panel {
+  right: 8px;
+  left: 8px;
+  top: 122px;
+  width: auto;
+  max-height: calc(100% - var(--tabbar-h) - 134px);
+  overflow-y: auto;
+}
+
+.mobile-banners {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(var(--tabbar-h) + 10px);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mobile-banners .banner {
+  margin-top: 0;
+  border: 1px solid var(--ink);
+  border-left-width: 4px;
+  box-shadow: 3px 3px 0 rgba(42, 33, 24, 0.25);
+}
+
+.mobile-tabbar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  background: var(--paper);
+  border-top: 2px solid var(--ink);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.app--kb .mobile-tabbar {
+  display: none;
+}
+
+.mobile-tabbar button {
+  min-height: 50px;
+  border: none;
+  border-radius: 0;
+  border-top: 3px solid transparent;
+  background: var(--paper);
+  padding: 6px 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+}
+
+.mobile-tabbar button + button {
+  border-left: 1px solid var(--hairline);
+}
+
+.mobile-tabbar button.on {
+  background: var(--paper-raised);
+  border-top-color: var(--contour);
+  color: var(--ink);
+}
+
+.mobile-tabbar button:hover:not(:disabled) {
+  background: var(--paper-raised);
+  color: var(--ink);
+}
+
+.tab-count {
+  font-size: 10px;
+  padding: 1px 4px;
+  background: var(--paper-sunken);
+  border: 1px solid var(--hairline);
+  border-radius: 2px;
+}
+
+.placement-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  background: var(--paper);
+  border-top: 2px solid var(--contour);
+  box-shadow: 0 -2px 0 rgba(42, 33, 24, 0.15);
+}
+
+.placement-msg {
+  font-family: 'Barlow Semi Condensed', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink);
+}
+
+.mobile-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: var(--tabbar-h);
+  z-index: 35;
+  max-height: min(64%, calc(100% - var(--tabbar-h) - 56px));
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+  border-top: 3px double var(--ink);
+  box-shadow: 0 -4px 14px rgba(42, 33, 24, 0.22);
+}
+
+.app--kb .mobile-sheet {
+  max-height: calc(100% - 12px);
+}
+
+.mobile-sheet--layers {
+  max-height: min(42%, 340px);
+}
+
+.mobile-sheet-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--paper);
+}
+
+.mobile-sheet-title {
+  font-family: 'Barlow Semi Condensed', sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--ink);
+}
+
+.mobile-sheet-close,
+.mobile-sheet-back {
+  min-height: 36px;
+  padding: 6px 12px;
+}
+
+.mobile-sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.app--mobile .results {
+  position: static;
+  max-height: none;
+  margin-top: 8px;
+  box-shadow: none;
+}
+
+.app--mobile .results button {
+  padding: 10px 10px;
+  min-height: 44px;
+}
+
+.app--mobile .layer-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.app--mobile .layer {
+  position: relative;
+  justify-content: center;
+  text-align: center;
+  padding: 8px 6px;
+  min-height: 40px;
+  border-color: var(--hairline);
+  background: var(--paper-sunken);
+  font-size: 12.5px;
+  line-height: 1.2;
+}
+
+.app--mobile .layer input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.app--mobile .layer.on {
+  border-color: var(--ink);
+  background: var(--paper-raised);
+  font-weight: 600;
+  box-shadow: inset 0 -2px 0 var(--contour);
+}
+
+.app--mobile input[type='range'] {
+  touch-action: pan-y;
+  height: 28px;
+}
+
+.mobile-disclosure {
+  border-top: 1px solid var(--hairline);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.disclosure-btn {
+  width: 100%;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.disclosure-meta {
+  color: var(--ink-soft);
+}
+
+.disclosure-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.app--mobile .data-list li {
+  min-height: 44px;
+  gap: 6px;
+}
+
+.app--mobile .data-list .eye,
+.app--mobile .data-list .del {
+  min-width: 38px;
+  min-height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+}
+
+.app--mobile .data-list .del {
+  margin-left: 4px;
+}
+
+.mobile-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mobile-editor .ins-photo {
+  width: 100%;
+  max-height: 220px;
+  object-fit: cover;
+  border: 1px solid var(--ink);
+  cursor: zoom-in;
+}
+
+.mobile-more-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.mobile-brand {
+  font-family: 'Barlow Semi Condensed', sans-serif;
+  font-size: 22px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.mobile-sheet-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.app--mobile .export-dialog {
+  padding-bottom: calc(16px + env(safe-area-inset-bottom));
+}
+
+@media (max-height: 500px) {
+  .app--mobile .mobile-sheet {
+    max-height: calc(100% - var(--tabbar-h) - 44px);
   }
 
-  .panel {
-    width: 100%;
-    max-height: 46vh;
-    border-right: none;
-    border-bottom: 3px double var(--ink);
-    transition: none;
-  }
-
-  /* The panel is a top sheet here - no horizontal slide, just hide it */
-  .panel.closed {
-    display: none;
-    margin-left: 0;
-  }
-
-  .inspector {
-    right: 8px;
-    left: 8px;
-    width: auto;
-  }
-
-  .here-panel {
-    right: 8px;
-    left: 8px;
-    top: 122px;
-    width: auto;
+  .app--mobile .mobile-sheet--layers {
+    max-height: min(48%, calc(100% - var(--tabbar-h) - 52px));
   }
 }

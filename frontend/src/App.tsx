@@ -1,4 +1,12 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react'
 import * as api from './api'
 import {
   estimateHeightsBytes,
@@ -130,6 +138,25 @@ function fmtBytes(n: number): string {
   return `${(n / 1073741824).toFixed(1)} GB`
 }
 
+type MobileSheet = 'find' | 'layers' | 'trip' | 'more'
+
+const MOBILE_MQ = '(max-width: 800px), (pointer: coarse) and (max-height: 500px)'
+
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia(query).matches : false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const mq = window.matchMedia(query)
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches)
+    setMatches(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [query])
+  return matches
+}
+
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const viewerRef = useRef<Viewer | null>(null)
@@ -243,6 +270,20 @@ export default function App() {
   const canGps =
     typeof navigator !== 'undefined' && 'geolocation' in navigator && window.isSecureContext
 
+  const isMobile = useMediaQuery(MOBILE_MQ)
+  const isCoarsePointer = useMediaQuery('(pointer: coarse)')
+  const [mobileSheet, setMobileSheet] = useState<MobileSheet | null>(null)
+  const [terrainSettingsOpen, setTerrainSettingsOpen] = useState(false)
+  const [vvh, setVvh] = useState<number | null>(null)
+  const [kbOpen, setKbOpen] = useState(false)
+  const autoOpenedFindRef = useRef(false)
+  const isMobileRef = useRef(isMobile)
+  isMobileRef.current = isMobile
+  const mobileSheetRef = useRef(mobileSheet)
+  mobileSheetRef.current = mobileSheet
+  const isCoarseRef = useRef(isCoarsePointer)
+  isCoarseRef.current = isCoarsePointer
+
   const modeRef = useRef(mode)
   modeRef.current = mode
   const overlaysRef = useRef(overlays)
@@ -284,6 +325,56 @@ export default function App() {
     setOverlays((prev) => prev.map((o) => (o.id === id ? ({ ...o, ...patch } as Overlay) : o)))
   }, [])
 
+  const closeMobileSheet = useCallback(() => {
+    setMobileSheet((prev) => {
+      if (prev === 'trip') setSelectedId(null)
+      return null
+    })
+  }, [])
+
+  const openMobileSheet = useCallback((tab: MobileSheet) => {
+    setGpsOpen(false)
+    setMode((m) => (m.type === 'idle' ? m : { type: 'idle' }))
+    setMobileSheet((prev) => {
+      if (prev === tab) {
+        if (tab === 'trip') setSelectedId(null)
+        return null
+      }
+      return tab
+    })
+  }, [])
+
+  const startPlacementMode = useCallback((next: Mode) => {
+    setMode(next)
+    if (isMobileRef.current) {
+      setMobileSheet(null)
+      setGpsOpen(false)
+    }
+  }, [])
+
+  // Track visualViewport height on mobile so open sheets adapt cleanly above
+  // the iOS/Android software keyboard without pushing inputs off-screen.
+  useEffect(() => {
+    if (!isMobile || typeof window === 'undefined' || !window.visualViewport) {
+      setVvh(null)
+      setKbOpen(false)
+      return
+    }
+    const vv = window.visualViewport
+    const sync = () => {
+      const h = Math.round(vv.height)
+      setVvh(h >= 200 ? h : null)
+      setKbOpen(window.innerHeight - vv.height > 120)
+    }
+    sync()
+    vv.addEventListener('resize', sync)
+    vv.addEventListener('scroll', sync)
+    return () => {
+      vv.removeEventListener('resize', sync)
+      vv.removeEventListener('scroll', sync)
+    }
+  }, [isMobile])
+
   // ---- viewer lifecycle -------------------------------------------------
 
   useEffect(() => {
@@ -307,16 +398,28 @@ export default function App() {
             setOverlays((prev) => [...prev, note])
             setSelectedId(note.id)
             setMode({ type: 'idle' })
+            if (isMobileRef.current) setMobileSheet('trip')
           } else if (m.type === 'place-photo' || m.type === 'move') {
             updateOverlay(m.id, { lon, lat })
             setSelectedId(m.id)
             setMode({ type: 'idle' })
+            if (isMobileRef.current) setMobileSheet('trip')
           } else {
             setSelectedId(null)
           }
         },
         onSelectOverlay: (id) => {
-          if (modeRef.current.type === 'idle') setSelectedId(id)
+          if (modeRef.current.type === 'idle') {
+            setSelectedId(id)
+            if (isMobileRef.current) {
+              if (id) {
+                setGpsOpen(false)
+                setMobileSheet('trip')
+              } else if (mobileSheetRef.current === 'trip') {
+                setMobileSheet(null)
+              }
+            }
+          }
         },
         onHeadingChange: (roseDeg) => {
           // Direct DOM write - this fires from the render loop
@@ -395,11 +498,12 @@ export default function App() {
         setLightbox(null)
         setExportDialog(false)
         setGpsOpen(false)
+        closeMobileSheet()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [closeMobileSheet])
 
   useEffect(() => {
     localStorage.setItem('mtnmkr-units', units)
@@ -510,9 +614,11 @@ export default function App() {
     viewerRef.current?.setLandmarks(landmarks, (m) => fmtElev(m, units))
   }, [landmarks, units])
 
-  // Close the search dropdown on any press outside it
+  // Close the desktop search dropdown on any press outside it (on mobile the
+  // results list flows inline inside the Find sheet instead of floating)
   useEffect(() => {
     const onDown = (e: PointerEvent) => {
+      if (isMobileRef.current) return
       if (searchWrapRef.current && !searchWrapRef.current.contains(e.target as Node)) {
         setResults([])
         setSearched(false)
@@ -592,6 +698,7 @@ export default function App() {
         })
         lastHashRef.current = hash
         location.hash = hash
+        if (isMobileRef.current) setMobileSheet(null)
         return true
       } catch (e) {
         if (reqId !== areaReqRef.current) return
@@ -868,6 +975,15 @@ export default function App() {
     })()
   }, [consumeGpxkitHandoff, fitTerrainToOverlays, loadFromHash, restoreArea])
 
+  // On mobile, open Find by default only after boot finishes with no terrain
+  // loaded (avoids flashing Find open while a saved session or hash restores).
+  useEffect(() => {
+    if (restored && isMobile && !meta && !autoOpenedFindRef.current) {
+      autoOpenedFindRef.current = true
+      setMobileSheet('find')
+    }
+  }, [restored, isMobile, meta])
+
   // Persist the session. Debounced because overlay edits fire on every drag
   // of a marker-size slider, and photos make each write non-trivial.
   useEffect(() => {
@@ -1055,7 +1171,7 @@ export default function App() {
     if (allAdded.length === 0) return
     setOverlays((prev) => [...prev, ...allAdded])
     const firstTrack = allAdded.find((o) => o.kind === 'track')
-    if (firstTrack) setSelectedId(firstTrack.id)
+    if (firstTrack && !isMobileRef.current) setSelectedId(firstTrack.id)
     const fallbackName = allAdded[0]?.source
     const curMeta = metaRef.current
     if (opts?.alwaysFit || !curMeta) {
@@ -1065,7 +1181,9 @@ export default function App() {
       if (cov.total > 0 && cov.inside === 0) {
         void fitTerrainToOverlays(allAdded, fallbackName)
       } else if (cov.total > 0 && cov.inside < cov.total) {
-        setError('Track extends past this area - click "Fit terrain to track" in the track card to reframe.')
+        setError(
+          'Track extends past this area - use "Fit terrain to track" in the track editor to reframe.',
+        )
       }
     }
   }
@@ -1106,11 +1224,16 @@ export default function App() {
       setError(`Skipped ${dupes} photo${dupes > 1 ? 's' : ''} already in the project.`)
     }
     if (firstUnplaced) {
-      // Surface the placement flow: select it so the photo panel with
+      // Surface the placement flow: select it so the photo editor with
       // "Place on terrain" opens immediately
       setSelectedId(firstUnplaced)
+      if (isMobileRef.current) setMobileSheet('trip')
       setError(
-        `${unplaced > 1 ? `${unplaced} photos have` : 'That photo has'} no GPS tag - use "Place on terrain" in the photo panel, then click the map.`,
+        `${unplaced > 1 ? `${unplaced} photos have` : 'That photo has'} no GPS tag - ${
+          isCoarseRef.current
+            ? 'tap "Place on terrain", then tap the map.'
+            : 'use "Place on terrain" in the photo panel, then click the map.'
+        }`,
       )
     }
   }
@@ -1368,6 +1491,7 @@ export default function App() {
 
   const onHereToggle = () => {
     if (!gpsOpen) {
+      setMobileSheet(null)
       setGpsOpen(true)
       if (canGps && !gpsFix && !gpsBusy) pingGps()
     } else {
@@ -1478,8 +1602,12 @@ export default function App() {
       : mode.type === 'place-photo' || mode.type === 'move'
         ? 'Click the terrain to set the location. Esc cancels.'
         : meta
-          ? 'Drag to pan · right-drag to rotate · scroll to zoom'
-          : 'Search for a peak or drop a GPX/KML to build terrain'
+          ? isCoarsePointer
+            ? 'Drag to pan · pinch zoom · 2-finger rotate'
+            : 'Drag to pan · right-drag to rotate · scroll to zoom'
+          : isMobile
+            ? 'Tap Find to search a peak or import a GPX'
+            : 'Search for a peak or drop a GPX/KML to build terrain'
 
   const gpsInBounds =
     gpsFix != null && hf != null && hf.sceneFromLonLat(gpsFix.lon, gpsFix.lat) != null
@@ -1513,610 +1641,804 @@ export default function App() {
   const tiffInput = useRef<HTMLInputElement>(null)
   const projectInput = useRef<HTMLInputElement>(null)
 
-  // ---- render -----------------------------------------------------------
+  // ---- shared section blocks (desktop sidebar + mobile bottom sheets) ---
 
-  return (
-    <div className="app" onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
-      <aside className={panelOpen ? 'panel' : 'panel closed'}>
-        <header className="masthead">
-          <h1>MtnMkr</h1>
-        </header>
+  const unitsToggleEl = (
+    <div className="units-toggle" role="group" aria-label="Units">
+      <button
+        className={units === 'metric' ? 'on' : ''}
+        onClick={() => setUnits('metric')}
+      >
+        km·m
+      </button>
+      <button
+        className={units === 'imperial' ? 'on' : ''}
+        onClick={() => setUnits('imperial')}
+      >
+        mi·ft
+      </button>
+    </div>
+  )
 
-        {offline && (
-          <div className="banner offline-banner">
-            Offline - cached peaks still work. Search and new terrain need a
-            connection.
-          </div>
+  const searchAndLocateEl = (
+    <>
+      <div className="search-wrap" ref={searchWrapRef}>
+        <form onSubmit={onSearch} className="search-row">
+          <input
+            value={q}
+            onChange={(e) => {
+              setQ(e.target.value)
+              setSearched(false)
+            }}
+            placeholder={
+              peakIndex
+                ? 'Filter the list'
+                : worldwide
+                  ? 'Peak name (worldwide) or "lat, lon"'
+                  : 'Peak name or "lat, lon"'
+            }
+            aria-label="Search for a peak"
+          />
+          <button type="submit" disabled={searching}>
+            {searching ? '...' : 'Find'}
+          </button>
+        </form>
+        <label className="worldwide-row" hidden={!caps}>
+          <input
+            type="checkbox"
+            checked={worldwide}
+            onChange={(e) => {
+              setWorldwide(e.target.checked)
+              setResults([])
+              setSearched(false)
+            }}
+          />
+          <span>Search worldwide</span>
+        </label>
+        {worldwide && (
+          <p className="worldwide-note">
+            Worldwide search queries komoot's public Photon service instead of
+            the bundled USGS index. It is a demo endpoint with no uptime
+            guarantee - heavy use is throttled or blocked, and results outside
+            the US only get ~30 m elevation anyway. Leave it off unless you
+            need a peak beyond the United States.
+          </p>
         )}
-        {updateReady && (
-          <div className="banner update-banner">
-            <span>A new version is ready.</span>
-            <button onClick={applyUpdate}>Reload</button>
-          </div>
-        )}
-
-        <section>
-          <div className="sec-head">
-            <h2>Locate</h2>
-            <div className="units-toggle" role="group" aria-label="Units">
-              <button
-                className={units === 'metric' ? 'on' : ''}
-                onClick={() => setUnits('metric')}
-              >
-                km·m
-              </button>
-              <button
-                className={units === 'imperial' ? 'on' : ''}
-                onClick={() => setUnits('imperial')}
-              >
-                mi·ft
-              </button>
-            </div>
-          </div>
-          <div className="search-wrap" ref={searchWrapRef}>
-            <form onSubmit={onSearch} className="search-row">
-              <input
-                value={q}
-                onChange={(e) => {
-                  setQ(e.target.value)
-                  setSearched(false)
-                }}
-                placeholder={
-                  peakIndex
-                    ? 'Filter the list'
-                    : worldwide
-                      ? 'Peak name (worldwide) or "lat, lon"'
-                      : 'Peak name or "lat, lon"'
-                }
-                aria-label="Search for a peak"
-              />
-              <button type="submit" disabled={searching}>
-                {searching ? '...' : 'Find'}
-              </button>
-            </form>
-            <label className="worldwide-row" hidden={!caps}>
-              <input
-                type="checkbox"
-                checked={worldwide}
-                onChange={(e) => {
-                  setWorldwide(e.target.checked)
-                  setResults([])
-                  setSearched(false)
-                }}
-              />
-              <span>Search worldwide</span>
-            </label>
-            {worldwide && (
-              <p className="worldwide-note">
-                Worldwide search queries komoot's public Photon service instead of
-                the bundled USGS index. It is a demo endpoint with no uptime
-                guarantee - heavy use is throttled or blocked, and results outside
-                the US only get ~30 m elevation anyway. Leave it off unless you
-                need a peak beyond the United States.
-              </p>
-            )}
-            <div className="index-row">
-              <span className="index-label">Colorado index</span>
-              <button
-                className={peakIndex === '14' ? 'active' : ''}
-                onClick={() => toggleIndex('14')}
-              >
-                14ers
-              </button>
-              <button
-                className={peakIndex === '13' ? 'active' : ''}
-                onClick={() => toggleIndex('13')}
-              >
-                13ers
-              </button>
-            </div>
-            {(peakIndex !== null || results.length > 0 || (searched && results.length === 0)) && (
-              <ul className="results">
-                {peakIndex !== null && (
-                  <>
-                    <li className="list-head mono">
-                      {shownPeaks.length === classPeaks.length
-                        ? `${classPeaks.length} peaks`
-                        : `${shownPeaks.length} of ${classPeaks.length} peaks`}
-                      {peakIndex === '14' ? ' ≥ 14,000 ft' : ' 13,000-13,999 ft'} · USGS GNIS
-                    </li>
-                    {shownPeaks.map((p) => (
-                      <li key={`${p.n}:${p.lat}`}>
-                        <button
-                          onClick={() => {
-                            setPeakIndex(null)
-                            setQ(p.n)
-                            void loadAreaAt(p.lat, p.lon, p.n, undefined, undefined, {
-                              isPeak: true,
-                              primaryKind: 'summit',
-                            })
-                          }}
-                        >
-                          <span className="result-name">{p.n}</span>
-                          <span className="result-detail">{fmtElev(p.e, units)}</span>
-                        </button>
-                      </li>
-                    ))}
-                    {shownPeaks.length === 0 && (
-                      <li className="no-hit">No peaks match that filter.</li>
-                    )}
-                  </>
-                )}
-                {results.map((r, i) => (
-                  <li key={i}>
+        <div className="index-row">
+          <span className="index-label">Colorado index</span>
+          <button
+            className={peakIndex === '14' ? 'active' : ''}
+            onClick={() => toggleIndex('14')}
+          >
+            14ers
+          </button>
+          <button
+            className={peakIndex === '13' ? 'active' : ''}
+            onClick={() => toggleIndex('13')}
+          >
+            13ers
+          </button>
+        </div>
+        {(peakIndex !== null || results.length > 0 || (searched && results.length === 0)) && (
+          <ul className="results">
+            {peakIndex !== null && (
+              <>
+                <li className="list-head mono">
+                  {shownPeaks.length === classPeaks.length
+                    ? `${classPeaks.length} peaks`
+                    : `${shownPeaks.length} of ${classPeaks.length} peaks`}
+                  {peakIndex === '14' ? ' ≥ 14,000 ft' : ' 13,000-13,999 ft'} · USGS GNIS
+                </li>
+                {shownPeaks.map((p) => (
+                  <li key={`${p.n}:${p.lat}`}>
                     <button
                       onClick={() => {
-                        setResults([])
-                        setSearched(false)
-                        setQ(shortName(r.name))
-                        const kind = searchTypeToPrimaryKind(r.type)
-                        void loadAreaAt(r.lat, r.lon, shortName(r.name), undefined, undefined, {
-                          isPeak: kind !== null,
-                          primaryKind: kind,
-                          skipPrebake: kind !== 'summit',
+                        setPeakIndex(null)
+                        setQ(p.n)
+                        void loadAreaAt(p.lat, p.lon, p.n, undefined, undefined, {
+                          isPeak: true,
+                          primaryKind: 'summit',
                         })
                       }}
                     >
-                      <span className="result-name">{shortName(r.name)}</span>
-                      <span className="result-detail">
-                        {r.type} · {r.name.split(',').slice(1, 3).join(',')}
-                      </span>
+                      <span className="result-name">{p.n}</span>
+                      <span className="result-detail">{fmtElev(p.e, units)}</span>
                     </button>
                   </li>
                 ))}
-                {searched && results.length === 0 && (
-                  <li className="no-hit">
-                    No mountains or terrain features found. Try a peak name, or
-                    paste "lat, lon".
-                  </li>
+                {shownPeaks.length === 0 && (
+                  <li className="no-hit">No peaks match that filter.</li>
                 )}
-              </ul>
+              </>
             )}
-          </div>
-          <button
-            type="button"
-            className="gpx-locate-btn"
-            title="Pick or drop a GPX, KML, or KMZ file to build and center the terrain around it"
-            onClick={() => {
-              setPeakIndex(null)
-              setResults([])
-              setSearched(false)
-              centerTrackInput.current?.click()
-            }}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault()
-              e.stopPropagation()
-              handleDropFiles(Array.from(e.dataTransfer.files), true)
-            }}
-          >
-            Center on GPX Track
-          </button>
-        </section>
-
-        {meta && (
-          <section className="sheet">
-            <h2>
-              {center?.primaryKind === 'summit'
-                ? 'Peak Data'
-                : center?.primaryKind === 'pass'
-                  ? 'Pass Data'
-                  : 'Area'}
-            </h2>
-            <div className="sheet-name">{center?.name ?? 'Unnamed area'}</div>
-            <div className="mono sheet-line">{formatDMS(meta.lat, meta.lon)}</div>
-            <div className="mono sheet-line">
-              {meta.dem_source === 'usgs-3dep' ? 'USGS 3DEP lidar/DEM' : 'Terrarium 30 m (non-US)'}
-              {' · '}
-              {fmtRes(meta.resolution_m, units)}
-            </div>
-            <HypsoStrip min={meta.min_elev} max={meta.max_elev} units={units} />
-          </section>
+            {results.map((r, i) => (
+              <li key={i}>
+                <button
+                  onClick={() => {
+                    setResults([])
+                    setSearched(false)
+                    setQ(shortName(r.name))
+                    const kind = searchTypeToPrimaryKind(r.type)
+                    void loadAreaAt(r.lat, r.lon, shortName(r.name), undefined, undefined, {
+                      isPeak: kind !== null,
+                      primaryKind: kind,
+                      skipPrebake: kind !== 'summit',
+                    })
+                  }}
+                >
+                  <span className="result-name">{shortName(r.name)}</span>
+                  <span className="result-detail">
+                    {r.type} · {r.name.split(',').slice(1, 3).join(',')}
+                  </span>
+                </button>
+              </li>
+            ))}
+            {searched && results.length === 0 && (
+              <li className="no-hit">
+                No mountains or terrain features found. Try a peak name, or
+                paste "lat, lon".
+              </li>
+            )}
+          </ul>
         )}
+      </div>
+      <button
+        type="button"
+        className="gpx-locate-btn"
+        title="Pick or drop a GPX, KML, or KMZ file to build and center the terrain around it"
+        onClick={() => {
+          setPeakIndex(null)
+          setResults([])
+          setSearched(false)
+          centerTrackInput.current?.click()
+        }}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          handleDropFiles(Array.from(e.dataTransfer.files), true)
+        }}
+      >
+        Center on GPX Track
+      </button>
+    </>
+  )
 
-        <section>
-          <h2>Terrain</h2>
-          <label className="field">
-            <span>
-              Radius <em className="mono">{fmtDistKm(radiusKm, units)}</em>
-            </span>
+  const areaDataEl = meta ? (
+    <div className="sheet-block">
+      <h2>
+        {center?.primaryKind === 'summit'
+          ? 'Peak Data'
+          : center?.primaryKind === 'pass'
+            ? 'Pass Data'
+            : 'Area'}
+      </h2>
+      <div className="sheet-name">{center?.name ?? 'Unnamed area'}</div>
+      <div className="mono sheet-line">{formatDMS(meta.lat, meta.lon)}</div>
+      <div className="mono sheet-line">
+        {meta.dem_source === 'usgs-3dep' ? 'USGS 3DEP lidar/DEM' : 'Terrarium 30 m (non-US)'}
+        {' · '}
+        {fmtRes(meta.resolution_m, units)}
+      </div>
+      <HypsoStrip min={meta.min_elev} max={meta.max_elev} units={units} />
+    </div>
+  ) : null
+
+  const terrainControlsEl = (
+    <>
+      <label className="field">
+        <span>
+          Radius <em className="mono">{fmtDistKm(radiusKm, units)}</em>
+        </span>
+        <input
+          type="range"
+          min={1}
+          max={15}
+          step={0.5}
+          value={radiusKm}
+          onChange={(e) => setRadiusKm(parseFloat(e.target.value))}
+        />
+      </label>
+      <label className="field">
+        <span>Grid detail</span>
+        <select value={size} onChange={(e) => setSize(parseInt(e.target.value))}>
+          {SIZES.map((s) => (
+            <option key={s.value} value={s.value}>
+              {s.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {center && (
+        <button
+          className="primary"
+          onClick={() =>
+            void loadAreaAt(center.lat, center.lon, center.name, radiusKm, size, {
+              isPeak: center.isPeak,
+              primaryKind: center.primaryKind,
+              skipPrebake: center.primaryKind !== 'summit',
+            })
+          }
+        >
+          Rebuild terrain
+        </button>
+      )}
+    </>
+  )
+
+  const layersControlsEl = (
+    <>
+      {isMobile && !meta && (
+        <div className="empty">
+          Load a peak or GPX track in Find first to adjust map layers.
+        </div>
+      )}
+      <div className="layer-list" role="radiogroup" aria-label="Base layer">
+        {(
+          [
+            ['shaded', 'Shaded relief'],
+            ['topo', 'USGS topo'],
+            ['imagery', 'Satellite (NAIP)'],
+          ] as [BaseLayer, string][]
+        )
+          .concat(customLayers.map((c) => [`custom:${c.id}` as BaseLayer, c.name]))
+          .map(([value, label]) => (
+            <label key={value} className={layer === value ? 'layer on' : 'layer'}>
+              <input
+                type="radio"
+                name="layer"
+                checked={layer === value}
+                disabled={!meta}
+                onChange={() => setLayer(value)}
+              />
+              {label}
+            </label>
+          ))}
+      </div>
+      {/* Only when a backend actually reported it. A null caps means no
+          backend at all, and the upload would have nowhere to go. */}
+      {caps?.geotiff === true && (
+        <button disabled={!meta} onClick={() => tiffInput.current?.click()}>
+          Add GeoTIFF layer
+        </button>
+      )}
+      <label className="field">
+        <span>
+          Relief <em className="mono">{relief}%</em>
+        </span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={relief}
+          disabled={!meta || layer === 'shaded' || layer.startsWith('custom:')}
+          onChange={(e) => setRelief(parseInt(e.target.value, 10))}
+        />
+      </label>
+      <label className="field">
+        <span>
+          Ambient occlusion <em className="mono">{ao}%</em>
+        </span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={ao}
+          disabled={!meta || layer === 'shaded' || layer.startsWith('custom:')}
+          onChange={(e) => setAo(parseInt(e.target.value, 10))}
+        />
+      </label>
+      {/* Slope and contours are shader-computed from the mesh, not from a
+          bake keyed to the base drape, so unlike relief and AO they work
+          over a custom GeoTIFF layer too - only the untextured shaded
+          layer has nothing to draw them on. */}
+      <label className="field">
+        <span>
+          Slope shading <em className="mono">{slope}%</em>
+        </span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={slope}
+          disabled={!meta}
+          onChange={(e) => setSlope(parseInt(e.target.value, 10))}
+        />
+      </label>
+      <label className="field">
+        <span>Contours</span>
+        <select
+          value={contours}
+          disabled={!meta}
+          onChange={(e) => setContours(parseFloat(e.target.value))}
+        >
+          <option value={0}>Off</option>
+          {contourChoices(units).map((c) => (
+            <option key={c.label} value={c.meters}>
+              {c.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="field">
+        <span>
+          Sun direction{' '}
+          <em className="mono">
+            {compassPoint(sunAz)} · {sunAz}°
+          </em>
+        </span>
+        <input
+          type="range"
+          min={90}
+          max={270}
+          step={1}
+          value={sunAz}
+          disabled={!meta}
+          onChange={(e) => setSunAz(parseInt(e.target.value, 10))}
+        />
+      </label>
+      <label className="field">
+        <span>
+          Sun height <em className="mono">{sunAlt}°</em>
+        </span>
+        <input
+          type="range"
+          min={5}
+          max={85}
+          step={1}
+          value={sunAlt}
+          disabled={!meta}
+          onChange={(e) => setSunAlt(parseInt(e.target.value, 10))}
+        />
+      </label>
+      <div className="label-toggles">
+        <span className="label-toggles-head">Labels</span>
+        <div className="label-toggles-group">
+          <label className="label-check">
             <input
-              type="range"
-              min={1}
-              max={15}
-              step={0.5}
-              value={radiusKm}
-              onChange={(e) => setRadiusKm(parseFloat(e.target.value))}
+              type="checkbox"
+              checked={showPeaks}
+              disabled={!meta}
+              onChange={(e) => setShowPeaks(e.target.checked)}
             />
+            <span>Peaks</span>
           </label>
-          <label className="field">
-            <span>Grid detail</span>
-            <select value={size} onChange={(e) => setSize(parseInt(e.target.value))}>
-              {SIZES.map((s) => (
-                <option key={s.value} value={s.value}>
-                  {s.label}
-                </option>
-              ))}
-            </select>
+          <label className="label-check">
+            <input
+              type="checkbox"
+              checked={showPasses}
+              disabled={!meta}
+              onChange={(e) => setShowPasses(e.target.checked)}
+            />
+            <span>Passes</span>
           </label>
-          {center && (
+        </div>
+      </div>
+    </>
+  )
+
+  const tripListEl = (
+    <>
+      <div className="btn-row">
+        <button onClick={() => trackInput.current?.click()}>Tracks</button>
+        <button disabled={!meta} onClick={() => photoInput.current?.click()}>
+          Photos
+        </button>
+        <button
+          disabled={!meta}
+          className={mode.type === 'place-note' ? 'active' : ''}
+          onClick={() => startPlacementMode({ type: 'place-note' })}
+        >
+          Note
+        </button>
+      </div>
+      <a
+        className="tool-link"
+        href={
+          location.pathname.startsWith('/mtnmkr')
+            ? '/demos/gpxkit.html'
+            : 'https://tgeddes.dev/demos/gpxkit.html'
+        }
+        target="_blank"
+        rel="noopener"
+      >
+        Trim or simplify a GPX in GPXkit &rarr;
+      </a>
+      {overlays.length === 0 ? (
+        <div className="empty">
+          {isMobile
+            ? 'Import GPX/KML/KMZ tracks, geotagged photos, or drop trip notes on the terrain.'
+            : 'Drop GPX, KML/KMZ, photos, or a GeoTIFF anywhere - a track outside the current area builds new terrain around it.'}
+        </div>
+      ) : (
+        <ul className="data-list">
+          {grouped.map((g) => {
+            const rows = g.items.map((o) => (
+              <li key={o.id} className={o.id === selectedId ? 'selected' : ''}>
+                <button
+                  className="eye"
+                  title={o.visible ? 'Hide' : 'Show'}
+                  onClick={() => updateOverlay(o.id, { visible: !o.visible })}
+                >
+                  {o.visible ? '●' : '○'}
+                </button>
+                <button className="data-name" onClick={() => setSelectedId(o.id)}>
+                  {o.kind === 'track' && (
+                    <span className="chip" style={{ background: o.color }} />
+                  )}
+                  {o.kind === 'photo' && <span className="glyph">▣</span>}
+                  {o.kind === 'note' && <span className="glyph">✚</span>}
+                  <span className="label">{o.name}</span>
+                  {o.kind === 'photo' && o.lon == null && (
+                    <span className="unplaced">unplaced</span>
+                  )}
+                </button>
+                <button
+                  className="del"
+                  title="Remove"
+                  onClick={() => {
+                    setOverlays((prev) => prev.filter((x) => x.id !== o.id))
+                    if (selectedId === o.id) setSelectedId(null)
+                  }}
+                >
+                  ✕
+                </button>
+              </li>
+            ))
+            if (g.source === null) return <Fragment key="ungrouped">{rows}</Fragment>
+            const waypoints = g.items.filter((o) => o.kind !== 'track') as (
+              | NoteOverlay
+              | PhotoOverlay
+            )[]
+            const allWptsVisible =
+              waypoints.length > 0 && waypoints.every((o) => o.visible)
+            return (
+              <Fragment key={`g:${g.source}`}>
+                <li className="group-head">
+                  {waypoints.length > 0 && (
+                    <button
+                      className="eye"
+                      title={
+                        allWptsVisible
+                          ? 'Hide all waypoints from this file'
+                          : 'Show all waypoints from this file'
+                      }
+                      onClick={() =>
+                        setGroupWaypointsVisible(g.source!, !allWptsVisible)
+                      }
+                    >
+                      {allWptsVisible ? '●' : '○'}
+                    </button>
+                  )}
+                  <span className="group-name">{g.source}</span>
+                  {waypoints.length > 0 && (
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={2}
+                      step={0.05}
+                      value={waypoints[0].scale ?? 1}
+                      onChange={(e) =>
+                        setGroupScale(g.source!, parseFloat(e.target.value))
+                      }
+                      title="Waypoint marker size"
+                      aria-label={`Waypoint marker size for ${g.source}`}
+                    />
+                  )}
+                </li>
+                {rows}
+              </Fragment>
+            )
+          })}
+        </ul>
+      )}
+    </>
+  )
+
+  const renderOverlayEditor = (item: Overlay) => (
+    <>
+      {item.kind === 'photo' && (
+        <>
+          <img
+            src={item.dataUrl}
+            alt={item.name}
+            className="ins-photo"
+            title={isCoarsePointer ? 'Tap to enlarge' : 'Click to enlarge'}
+            onClick={() => setLightbox(item.dataUrl)}
+          />
+          <div className="ins-name">{item.name}</div>
+          {item.lon != null && item.lat != null ? (
+            <div className="mono ins-line">
+              {formatDMS(item.lat, item.lon)}
+              {elevOf(item.lon, item.lat) != null &&
+                ` · ${fmtElev(elevOf(item.lon, item.lat)!, units)}`}
+            </div>
+          ) : (
+            <div className="ins-line">Not placed yet</div>
+          )}
+          <div className="btn-row">
             <button
-              className="primary"
               onClick={() =>
-                void loadAreaAt(center.lat, center.lon, center.name, radiusKm, size, {
-                  isPeak: center.isPeak,
-                  primaryKind: center.primaryKind,
-                  skipPrebake: center.primaryKind !== 'summit',
+                startPlacementMode({
+                  type: item.lon == null ? 'place-photo' : 'move',
+                  id: item.id,
                 })
               }
             >
-              Rebuild terrain
+              {item.lon == null ? 'Place on terrain' : 'Move'}
             </button>
-          )}
-        </section>
-
-        <section>
-          <h2>Layers</h2>
-          <div className="layer-list" role="radiogroup" aria-label="Base layer">
-            {(
-              [
-                ['shaded', 'Shaded relief'],
-                ['topo', 'USGS topo'],
-                ['imagery', 'Satellite (NAIP)'],
-              ] as [BaseLayer, string][]
-            )
-              .concat(customLayers.map((c) => [`custom:${c.id}` as BaseLayer, c.name]))
-              .map(([value, label]) => (
-                <label key={value} className={layer === value ? 'layer on' : 'layer'}>
-                  <input
-                    type="radio"
-                    name="layer"
-                    checked={layer === value}
-                    disabled={!meta}
-                    onChange={() => setLayer(value)}
-                  />
-                  {label}
-                </label>
-              ))}
-          </div>
-          {/* Only when a backend actually reported it. A null caps means no
-              backend at all, and the upload would have nowhere to go. */}
-          {caps?.geotiff === true && (
-            <button disabled={!meta} onClick={() => tiffInput.current?.click()}>
-              Add GeoTIFF layer
-            </button>
-          )}
-          <label className="field">
-            <span>
-              Relief <em className="mono">{relief}%</em>
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              step={1}
-              value={relief}
-              disabled={!meta || layer === 'shaded' || layer.startsWith('custom:')}
-              onChange={(e) => setRelief(parseInt(e.target.value, 10))}
-            />
-          </label>
-          <label className="field">
-            <span>
-              Ambient occlusion <em className="mono">{ao}%</em>
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              step={1}
-              value={ao}
-              disabled={!meta || layer === 'shaded' || layer.startsWith('custom:')}
-              onChange={(e) => setAo(parseInt(e.target.value, 10))}
-            />
-          </label>
-          {/* Slope and contours are shader-computed from the mesh, not from a
-              bake keyed to the base drape, so unlike relief and AO they work
-              over a custom GeoTIFF layer too - only the untextured shaded
-              layer has nothing to draw them on. */}
-          <label className="field">
-            <span>
-              Slope shading <em className="mono">{slope}%</em>
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              step={1}
-              value={slope}
-              disabled={!meta}
-              onChange={(e) => setSlope(parseInt(e.target.value, 10))}
-            />
-          </label>
-          <label className="field">
-            <span>Contours</span>
-            <select
-              value={contours}
-              disabled={!meta}
-              onChange={(e) => setContours(parseFloat(e.target.value))}
-            >
-              <option value={0}>Off</option>
-              {contourChoices(units).map((c) => (
-                <option key={c.label} value={c.meters}>
-                  {c.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field">
-            <span>
-              Sun direction{' '}
-              <em className="mono">
-                {compassPoint(sunAz)} · {sunAz}°
-              </em>
-            </span>
-            <input
-              type="range"
-              min={90}
-              max={270}
-              step={1}
-              value={sunAz}
-              disabled={!meta}
-              onChange={(e) => setSunAz(parseInt(e.target.value, 10))}
-            />
-          </label>
-          <label className="field">
-            <span>
-              Sun height <em className="mono">{sunAlt}°</em>
-            </span>
-            <input
-              type="range"
-              min={5}
-              max={85}
-              step={1}
-              value={sunAlt}
-              disabled={!meta}
-              onChange={(e) => setSunAlt(parseInt(e.target.value, 10))}
-            />
-          </label>
-          <div className="label-toggles">
-            <span className="label-toggles-head">Labels</span>
-            <div className="label-toggles-group">
-              <label className="label-check">
+            {item.lon != null && (
+              <label className="marker-size" title="Adjust marker size">
+                <span>Size</span>
                 <input
-                  type="checkbox"
-                  checked={showPeaks}
-                  disabled={!meta}
-                  onChange={(e) => setShowPeaks(e.target.checked)}
+                  type="range"
+                  min={0.1}
+                  max={2}
+                  step={0.05}
+                  value={item.scale ?? 1}
+                  onChange={(e) =>
+                    updateOverlay(item.id, { scale: parseFloat(e.target.value) })
+                  }
+                  aria-label="Marker size"
                 />
-                <span>Peaks</span>
               </label>
-              <label className="label-check">
-                <input
-                  type="checkbox"
-                  checked={showPasses}
-                  disabled={!meta}
-                  onChange={(e) => setShowPasses(e.target.checked)}
-                />
-                <span>Passes</span>
-              </label>
-            </div>
-          </div>
-        </section>
-
-        <section>
-          <h2>Trip data</h2>
-          <div className="btn-row">
-            <button onClick={() => trackInput.current?.click()}>
-              Tracks
-            </button>
-            <button disabled={!meta} onClick={() => photoInput.current?.click()}>
-              Photos
-            </button>
-            <button
-              disabled={!meta}
-              className={mode.type === 'place-note' ? 'active' : ''}
-              onClick={() => setMode({ type: 'place-note' })}
-            >
-              Note
-            </button>
-          </div>
-          <a
-            className="tool-link"
-            href={
-              location.pathname.startsWith('/mtnmkr')
-                ? '/demos/gpxkit.html'
-                : 'https://tgeddes.dev/demos/gpxkit.html'
-            }
-            target="_blank"
-            rel="noopener"
-          >
-            Trim or simplify a GPX in GPXkit &rarr;
-          </a>
-          {overlays.length === 0 ? (
-            <div className="empty">
-              Drop GPX, KML/KMZ, photos, or a GeoTIFF anywhere - a track outside
-              the current area builds new terrain around it.
-            </div>
-          ) : (
-            <ul className="data-list">
-              {grouped.map((g) => {
-                const rows = g.items.map((o) => (
-                  <li key={o.id} className={o.id === selectedId ? 'selected' : ''}>
-                    <button
-                      className="eye"
-                      title={o.visible ? 'Hide' : 'Show'}
-                      onClick={() => updateOverlay(o.id, { visible: !o.visible })}
-                    >
-                      {o.visible ? '●' : '○'}
-                    </button>
-                    <button className="data-name" onClick={() => setSelectedId(o.id)}>
-                      {o.kind === 'track' && (
-                        <span className="chip" style={{ background: o.color }} />
-                      )}
-                      {o.kind === 'photo' && <span className="glyph">▣</span>}
-                      {o.kind === 'note' && <span className="glyph">✚</span>}
-                      <span className="label">{o.name}</span>
-                      {o.kind === 'photo' && o.lon == null && (
-                        <span className="unplaced">unplaced</span>
-                      )}
-                    </button>
-                    <button
-                      className="del"
-                      title="Remove"
-                      onClick={() => {
-                        setOverlays((prev) => prev.filter((x) => x.id !== o.id))
-                        if (selectedId === o.id) setSelectedId(null)
-                      }}
-                    >
-                      ✕
-                    </button>
-                  </li>
-                ))
-                if (g.source === null) return <Fragment key="ungrouped">{rows}</Fragment>
-                const waypoints = g.items.filter((o) => o.kind !== 'track') as (
-                  | NoteOverlay
-                  | PhotoOverlay
-                )[]
-                const allWptsVisible =
-                  waypoints.length > 0 && waypoints.every((o) => o.visible)
-                return (
-                  <Fragment key={`g:${g.source}`}>
-                    <li className="group-head">
-                      {waypoints.length > 0 && (
-                        <button
-                          className="eye"
-                          title={
-                            allWptsVisible
-                              ? 'Hide all waypoints from this file'
-                              : 'Show all waypoints from this file'
-                          }
-                          onClick={() =>
-                            setGroupWaypointsVisible(g.source!, !allWptsVisible)
-                          }
-                        >
-                          {allWptsVisible ? '●' : '○'}
-                        </button>
-                      )}
-                      <span className="group-name">{g.source}</span>
-                      {waypoints.length > 0 && (
-                        <input
-                          type="range"
-                          min={0.1}
-                          max={2}
-                          step={0.05}
-                          value={waypoints[0].scale ?? 1}
-                          onChange={(e) =>
-                            setGroupScale(g.source!, parseFloat(e.target.value))
-                          }
-                          title="Waypoint marker size"
-                          aria-label={`Waypoint marker size for ${g.source}`}
-                        />
-                      )}
-                    </li>
-                    {rows}
-                  </Fragment>
-                )
-              })}
-            </ul>
-          )}
-        </section>
-
-        <section>
-          <h2>Offline</h2>
-          <p className="offline-note">
-            Peaks you open are cached on this device, and your tracks, photos, and
-            notes are saved as you go - so a reload with no signal still works.
-            On iPhone, use Share &rarr; Add to Home Screen: Safari wipes cached
-            data after 7 days without a visit, and home-screen apps are exempt.
-            Tap "My Position (GPS)" once while online to grant location
-            permission - your phone's GPS chip still works offline with no cell
-            signal.
-          </p>
-          <div className="offline-stat mono">
-            {storage?.usageBytes != null
-              ? `${fmtBytes(storage.usageBytes)} cached${
-                  storage.quotaBytes ? ` of ${fmtBytes(storage.quotaBytes)} available` : ''
-                }`
-              : 'Storage use unavailable'}
-            {storage?.persisted ? ' · protected from eviction' : ''}
-          </div>
-          <div className="btn-row">
-            {!storage?.persisted && (
-              <button
-                onClick={() =>
-                  void requestPersistence().then(() => storageInfo().then(setStorage))
-                }
-              >
-                Keep offline data
-              </button>
             )}
-            <button
-              onClick={() => {
-                void (async () => {
-                  await clearCachedTerrain()
-                  await clearSession()
-                  setStorage(await storageInfo())
-                })()
-              }}
-            >
-              Clear cache
-            </button>
           </div>
-        </section>
-
-        <section>
-          <h2>Project Data</h2>
+        </>
+      )}
+      {item.kind === 'note' && (
+        <>
+          <input
+            className="ins-title"
+            value={item.name}
+            onChange={(e) => updateOverlay(item.id, { name: e.target.value })}
+          />
+          <textarea
+            placeholder="Trip report, conditions, beta..."
+            value={item.body}
+            onChange={(e) => updateOverlay(item.id, { body: e.target.value })}
+            rows={isMobile ? 4 : 5}
+          />
+          <div className="mono ins-line">
+            {formatDMS(item.lat, item.lon)}
+            {elevOf(item.lon, item.lat) != null &&
+              ` · ${fmtElev(elevOf(item.lon, item.lat)!, units)}`}
+          </div>
           <div className="btn-row">
-            <button disabled={!meta} onClick={exportProject}>
-              Export
+            <button onClick={() => startPlacementMode({ type: 'move', id: item.id })}>
+              Move
             </button>
-            <button onClick={() => projectInput.current?.click()}>Import</button>
+            <label className="marker-size" title="Adjust marker size">
+              <span>Size</span>
+              <input
+                type="range"
+                min={0.1}
+                max={2}
+                step={0.05}
+                value={item.scale ?? 1}
+                onChange={(e) =>
+                  updateOverlay(item.id, { scale: parseFloat(e.target.value) })
+                }
+                aria-label="Marker size"
+              />
+            </label>
           </div>
-          <h3>Offline Map Export</h3>
-          <div className="btn-stack">
-            <button
-              disabled={!meta}
-              onClick={openExportDialog}
-              title="Self-contained interactive 3D map (.html for browsers or .epub for Apple Books)"
-            >
-              Export HTML/EPUB
-            </button>
-            <button
-              disabled={!meta}
-              onClick={() => void exportUsdzFile()}
-              title="View-only 3D model (.usdz) for Apple AR Quick Look on iPhone, iPad, and Mac"
-            >
-              Export USDZ (3D/AR)
+        </>
+      )}
+      {item.kind === 'track' && selectedTrackStats && (
+        <>
+          <div className="ins-name">{item.name}</div>
+          <div className="mono ins-line">
+            {fmtDistKm(selectedTrackStats.km, units)}
+            {selectedTrackStats.gainM != null &&
+              ` · ↑ ${fmtElev(selectedTrackStats.gainM, units)}`}
+            {selectedTrackStats.lossM != null &&
+              ` · ↓ ${fmtElev(selectedTrackStats.lossM, units)}`}
+          </div>
+          <div className="mono ins-line">
+            {selectedTrackStats.minElev != null &&
+              selectedTrackStats.maxElev != null &&
+              `low ${fmtElev(selectedTrackStats.minElev, units)} · high ${fmtElev(
+                selectedTrackStats.maxElev,
+                units,
+              )} · `}
+            {selectedTrackStats.points} points
+          </div>
+          <label className="field">
+            <span>Color</span>
+            <input
+              type="color"
+              value={item.color}
+              onChange={(e) => updateOverlay(item.id, { color: e.target.value })}
+            />
+          </label>
+          <div className="btn-row">
+            <button onClick={() => void fitTerrainToOverlays([item], item.name)}>
+              Fit terrain to track
             </button>
           </div>
-          <p className="offline-note">
-            HTML/EPUB exports an interactive offline map. USDZ exports a
-            view-only 3D model for Apple AR Quick Look (iPhone, iPad, Mac) -
-            opens natively with no app, with the active layer and tracks baked
-            in.
-          </p>
-        </section>
+        </>
+      )}
+    </>
+  )
 
-        <footer className="credits mono">
-          Elevation USGS 3DEP · Topo and NAIP USGS · Search Photon/OSM · Peak index USGS GNIS
-        </footer>
-      </aside>
+  const offlineSectionEl = (
+    <>
+      <h2>Offline</h2>
+      <p className="offline-note">
+        Peaks you open are cached on this device, and your tracks, photos, and
+        notes are saved as you go - so a reload with no signal still works.
+        On iPhone, use Share &rarr; Add to Home Screen: Safari wipes cached
+        data after 7 days without a visit, and home-screen apps are exempt.
+        Tap "My Position (GPS)" once while online to grant location
+        permission - your phone's GPS chip still works offline with no cell
+        signal.
+      </p>
+      <div className="offline-stat mono">
+        {storage?.usageBytes != null
+          ? `${fmtBytes(storage.usageBytes)} cached${
+              storage.quotaBytes ? ` of ${fmtBytes(storage.quotaBytes)} available` : ''
+            }`
+          : 'Storage use unavailable'}
+        {storage?.persisted ? ' · protected from eviction' : ''}
+      </div>
+      <div className="btn-row">
+        {!storage?.persisted && (
+          <button
+            onClick={() =>
+              void requestPersistence().then(() => storageInfo().then(setStorage))
+            }
+          >
+            Keep offline data
+          </button>
+        )}
+        <button
+          onClick={() => {
+            void (async () => {
+              await clearCachedTerrain()
+              await clearSession()
+              setStorage(await storageInfo())
+            })()
+          }}
+        >
+          Clear cache
+        </button>
+      </div>
+    </>
+  )
+
+  const projectSectionEl = (
+    <>
+      <h2>Project Data</h2>
+      <div className="btn-row">
+        <button disabled={!meta} onClick={exportProject}>
+          Export
+        </button>
+        <button onClick={() => projectInput.current?.click()}>Import</button>
+      </div>
+      <h3>Offline Map Export</h3>
+      <div className="btn-stack">
+        <button
+          disabled={!meta}
+          onClick={openExportDialog}
+          title="Self-contained interactive 3D map (.html for browsers or .epub for Apple Books)"
+        >
+          Export HTML/EPUB
+        </button>
+        <button
+          disabled={!meta}
+          onClick={() => void exportUsdzFile()}
+          title="View-only 3D model (.usdz) for Apple AR Quick Look on iPhone, iPad, and Mac"
+        >
+          Export USDZ (3D/AR)
+        </button>
+      </div>
+      <p className="offline-note">
+        HTML/EPUB exports an interactive offline map. USDZ exports a
+        view-only 3D model for Apple AR Quick Look (iPhone, iPad, Mac) -
+        opens natively with no app, with the active layer and tracks baked
+        in.
+      </p>
+    </>
+  )
+
+  // ---- render -----------------------------------------------------------
+
+  return (
+    <div
+      className={`app${isMobile ? ' app--mobile' : ''}${kbOpen ? ' app--kb' : ''}`}
+      style={isMobile && vvh ? ({ '--vvh': `${vvh}px` } as CSSProperties) : undefined}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={onDrop}
+    >
+      {!isMobile && (
+        <aside className={panelOpen ? 'panel' : 'panel closed'}>
+          <header className="masthead">
+            <h1>MtnMkr</h1>
+          </header>
+
+          {offline && (
+            <div className="banner offline-banner">
+              Offline - cached peaks still work. Search and new terrain need a
+              connection.
+            </div>
+          )}
+          {updateReady && (
+            <div className="banner update-banner">
+              <span>A new version is ready.</span>
+              <button onClick={applyUpdate}>Reload</button>
+            </div>
+          )}
+
+          <section>
+            <div className="sec-head">
+              <h2>Locate</h2>
+              {unitsToggleEl}
+            </div>
+            {searchAndLocateEl}
+          </section>
+
+          {areaDataEl && <section className="sheet">{areaDataEl}</section>}
+
+          <section>
+            <h2>Terrain</h2>
+            {terrainControlsEl}
+          </section>
+
+          <section>
+            <h2>Layers</h2>
+            {layersControlsEl}
+          </section>
+
+          <section>
+            <h2>Trip data</h2>
+            {tripListEl}
+          </section>
+
+          <section>{offlineSectionEl}</section>
+
+          <section>{projectSectionEl}</section>
+
+          <footer className="credits mono">
+            Elevation USGS 3DEP · Topo and NAIP USGS · Search Photon/OSM · Peak index USGS GNIS
+          </footer>
+        </aside>
+      )}
 
       <main className="stage">
         <canvas ref={canvasRef} />
-        <button
-          className="panel-toggle"
-          title={panelOpen ? 'Hide panel' : 'Show panel'}
-          aria-label={panelOpen ? 'Hide the side panel' : 'Show the side panel'}
-          aria-expanded={panelOpen}
-          onClick={() => {
-            const next = !panelOpen
-            setPanelOpen(next)
-            localStorage.setItem('mtnmkr-panel', next ? 'open' : 'closed')
-          }}
-        >
-          {panelOpen ? '◂' : '▸'}
-        </button>
+        {!isMobile && (
+          <button
+            className="panel-toggle"
+            title={panelOpen ? 'Hide panel' : 'Show panel'}
+            aria-label={panelOpen ? 'Hide the side panel' : 'Show the side panel'}
+            aria-expanded={panelOpen}
+            onClick={() => {
+              const next = !panelOpen
+              setPanelOpen(next)
+              localStorage.setItem('mtnmkr-panel', next ? 'open' : 'closed')
+            }}
+          >
+            {panelOpen ? '◂' : '▸'}
+          </button>
+        )}
+        {isMobile && meta && mode.type === 'idle' && (
+          <button
+            type="button"
+            className="mobile-title-pill"
+            title="View terrain details and settings"
+            onClick={() => {
+              setGpsOpen(false)
+              setTerrainSettingsOpen(true)
+              setMobileSheet('find')
+            }}
+          >
+            {center?.name ?? 'Unnamed area'}
+          </button>
+        )}
         <button
           className="compass"
           title="Face north"
@@ -2298,7 +2620,25 @@ export default function App() {
             {gpsMsg && <div className="here-msg mono">{gpsMsg}</div>}
           </div>
         )}
-        <div className="hud mono">{hint}</div>
+        {(!isMobile || (!mobileSheet && !gpsOpen && mode.type === 'idle')) && (
+          <div className="hud mono">{hint}</div>
+        )}
+        {isMobile && !mobileSheet && mode.type === 'idle' && (offline || updateReady) && (
+          <div className="mobile-banners">
+            {offline && (
+              <div className="banner offline-banner">
+                Offline - cached peaks still work. Search and new terrain need a
+                connection.
+              </div>
+            )}
+            {updateReady && (
+              <div className="banner update-banner">
+                <span>A new version is ready.</span>
+                <button onClick={applyUpdate}>Reload</button>
+              </div>
+            )}
+          </div>
+        )}
         {busy && (
           <div className="busy" role="status">
             <div className="spinner" />
@@ -2311,123 +2651,177 @@ export default function App() {
           </button>
         )}
 
-        {selected && (
-          <div className="inspector">
-            {selected.kind === 'photo' && (
-              <>
-                <img
-                  src={selected.dataUrl}
-                  alt={selected.name}
-                  className="ins-photo"
-                  title="Click to enlarge"
-                  onClick={() => setLightbox(selected.dataUrl)}
-                />
-                <div className="ins-name">{selected.name}</div>
-                {selected.lon != null && selected.lat != null ? (
-                  <div className="mono ins-line">
-                    {formatDMS(selected.lat, selected.lon)}
-                    {elevOf(selected.lon, selected.lat) != null &&
-                      ` · ${fmtElev(elevOf(selected.lon, selected.lat)!, units)}`}
+        {!isMobile && selected && (
+          <div className="inspector">{renderOverlayEditor(selected)}</div>
+        )}
+
+        {isMobile && mobileSheet && mode.type === 'idle' && (
+          <div
+            className={
+              mobileSheet === 'layers'
+                ? 'mobile-sheet mobile-sheet--layers'
+                : 'mobile-sheet'
+            }
+            role="dialog"
+            aria-label={
+              mobileSheet === 'find'
+                ? 'Find'
+                : mobileSheet === 'layers'
+                  ? 'Layers'
+                  : mobileSheet === 'trip'
+                    ? selected
+                      ? selected.name
+                      : 'Trip'
+                    : 'More'
+            }
+          >
+            <div className="mobile-sheet-head">
+              {mobileSheet === 'trip' && selected ? (
+                <button
+                  type="button"
+                  className="mobile-sheet-back"
+                  onClick={() => setSelectedId(null)}
+                >
+                  &larr; Trip items
+                </button>
+              ) : (
+                <span className="mobile-sheet-title">
+                  {mobileSheet === 'find'
+                    ? 'Find'
+                    : mobileSheet === 'layers'
+                      ? 'Layers'
+                      : mobileSheet === 'trip'
+                        ? 'Trip'
+                        : 'More'}
+                </span>
+              )}
+              <button
+                type="button"
+                className="mobile-sheet-close"
+                onClick={closeMobileSheet}
+              >
+                Close
+              </button>
+            </div>
+            <div className="mobile-sheet-body">
+              {mobileSheet === 'find' && (
+                <>
+                  {searchAndLocateEl}
+                  <div className="mobile-disclosure">
+                    <button
+                      type="button"
+                      className="disclosure-btn"
+                      aria-expanded={terrainSettingsOpen}
+                      onClick={() => setTerrainSettingsOpen((v) => !v)}
+                    >
+                      <span>Terrain settings</span>
+                      <span className="disclosure-meta mono">
+                        {meta ? `${fmtDistKm(meta.radius_km, units)} · ${meta.size} ` : ''}
+                        {terrainSettingsOpen ? '▴' : '▾'}
+                      </span>
+                    </button>
+                    {terrainSettingsOpen && (
+                      <div className="disclosure-body">
+                        {areaDataEl}
+                        {terrainControlsEl}
+                      </div>
+                    )}
                   </div>
+                </>
+              )}
+              {mobileSheet === 'layers' && layersControlsEl}
+              {mobileSheet === 'trip' &&
+                (selected ? (
+                  <div className="mobile-editor">{renderOverlayEditor(selected)}</div>
                 ) : (
-                  <div className="ins-line">Not placed yet</div>
-                )}
-                <div className="btn-row">
-                  <button onClick={() => setMode({ type: selected.lon == null ? 'place-photo' : 'move', id: selected.id })}>
-                    {selected.lon == null ? 'Place on terrain' : 'Move'}
-                  </button>
-                  {selected.lon != null && (
-                    <label className="marker-size" title="Adjust marker size">
-                      <span>Size</span>
-                      <input
-                        type="range"
-                        min={0.1}
-                        max={2}
-                        step={0.05}
-                        value={selected.scale ?? 1}
-                        onChange={(e) =>
-                          updateOverlay(selected.id, { scale: parseFloat(e.target.value) })
-                        }
-                        aria-label="Marker size"
-                      />
-                    </label>
+                  tripListEl
+                ))}
+              {mobileSheet === 'more' && (
+                <>
+                  <div className="mobile-more-head">
+                    <span className="mobile-brand">MtnMkr</span>
+                    {unitsToggleEl}
+                  </div>
+                  {offline && (
+                    <div className="banner offline-banner">
+                      Offline - cached peaks still work. Search and new terrain need a
+                      connection.
+                    </div>
                   )}
-                </div>
-              </>
-            )}
-            {selected.kind === 'note' && (
-              <>
-                <input
-                  className="ins-title"
-                  value={selected.name}
-                  onChange={(e) => updateOverlay(selected.id, { name: e.target.value })}
-                />
-                <textarea
-                  placeholder="Trip report, conditions, beta..."
-                  value={selected.body}
-                  onChange={(e) => updateOverlay(selected.id, { body: e.target.value })}
-                  rows={5}
-                />
-                <div className="mono ins-line">
-                  {formatDMS(selected.lat, selected.lon)}
-                  {elevOf(selected.lon, selected.lat) != null &&
-                    ` · ${fmtElev(elevOf(selected.lon, selected.lat)!, units)}`}
-                </div>
-                <div className="btn-row">
-                  <button onClick={() => setMode({ type: 'move', id: selected.id })}>Move</button>
-                  <label className="marker-size" title="Adjust marker size">
-                    <span>Size</span>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={2}
-                      step={0.05}
-                      value={selected.scale ?? 1}
-                      onChange={(e) =>
-                        updateOverlay(selected.id, { scale: parseFloat(e.target.value) })
-                      }
-                      aria-label="Marker size"
-                    />
-                  </label>
-                </div>
-              </>
-            )}
-            {selected.kind === 'track' && selectedTrackStats && (
-              <>
-                <div className="ins-name">{selected.name}</div>
-                <div className="mono ins-line">
-                  {fmtDistKm(selectedTrackStats.km, units)}
-                  {selectedTrackStats.gainM != null &&
-                    ` · ↑ ${fmtElev(selectedTrackStats.gainM, units)}`}
-                  {selectedTrackStats.lossM != null &&
-                    ` · ↓ ${fmtElev(selectedTrackStats.lossM, units)}`}
-                </div>
-                <div className="mono ins-line">
-                  {selectedTrackStats.minElev != null &&
-                    selectedTrackStats.maxElev != null &&
-                    `low ${fmtElev(selectedTrackStats.minElev, units)} · high ${fmtElev(
-                      selectedTrackStats.maxElev,
-                      units,
-                    )} · `}
-                  {selectedTrackStats.points} points
-                </div>
-                <label className="field">
-                  <span>Color</span>
-                  <input
-                    type="color"
-                    value={selected.color}
-                    onChange={(e) => updateOverlay(selected.id, { color: e.target.value })}
-                  />
-                </label>
-                <div className="btn-row">
-                  <button onClick={() => void fitTerrainToOverlays([selected], selected.name)}>
-                    Fit terrain to track
-                  </button>
-                </div>
-              </>
-            )}
+                  {updateReady && (
+                    <div className="banner update-banner">
+                      <span>A new version is ready.</span>
+                      <button onClick={applyUpdate}>Reload</button>
+                    </div>
+                  )}
+                  <div className="mobile-sheet-sec">{offlineSectionEl}</div>
+                  <div className="mobile-sheet-sec">{projectSectionEl}</div>
+                  <footer className="credits mono">
+                    Elevation USGS 3DEP · Topo and NAIP USGS · Search Photon/OSM · Peak index USGS GNIS
+                  </footer>
+                </>
+              )}
+            </div>
           </div>
         )}
+
+        {isMobile &&
+          (mode.type !== 'idle' ? (
+            <div className="placement-bar" role="status">
+              <span className="placement-msg">
+                {mode.type === 'place-note'
+                  ? 'Tap the terrain to place note'
+                  : mode.type === 'place-photo'
+                    ? 'Tap the terrain to place photo'
+                    : 'Tap the terrain to move pin'}
+              </span>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => setMode({ type: 'idle' })}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <nav className="mobile-tabbar" aria-label="Map tools">
+              <button
+                type="button"
+                className={mobileSheet === 'find' ? 'on' : ''}
+                aria-pressed={mobileSheet === 'find'}
+                onClick={() => openMobileSheet('find')}
+              >
+                Find
+              </button>
+              <button
+                type="button"
+                className={mobileSheet === 'layers' ? 'on' : ''}
+                aria-pressed={mobileSheet === 'layers'}
+                onClick={() => openMobileSheet('layers')}
+              >
+                Layers
+              </button>
+              <button
+                type="button"
+                className={mobileSheet === 'trip' ? 'on' : ''}
+                aria-pressed={mobileSheet === 'trip'}
+                onClick={() => openMobileSheet('trip')}
+              >
+                <span>Trip</span>
+                {overlays.length > 0 && (
+                  <span className="tab-count mono">{overlays.length}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                className={mobileSheet === 'more' ? 'on' : ''}
+                aria-pressed={mobileSheet === 'more'}
+                onClick={() => openMobileSheet('more')}
+              >
+                More
+              </button>
+            </nav>
+          ))}
       </main>
 
       {lightbox && (
@@ -2589,36 +2983,43 @@ function HypsoStrip({ min, max, units }: { min: number; max: number; units: Unit
   useEffect(() => {
     const canvas = ref.current
     if (!canvas) return
-    const dpr = window.devicePixelRatio || 1
-    const w = canvas.clientWidth * dpr
-    const h = canvas.clientHeight * dpr
-    canvas.width = w
-    canvas.height = h
-    const ctx = canvas.getContext('2d')!
-    const grad = ctx.createLinearGradient(0, 0, w, 0)
-    grad.addColorStop(0, '#4A7A52')
-    grad.addColorStop(0.35, '#97A567')
-    grad.addColorStop(0.6, '#C8B78A')
-    grad.addColorStop(0.82, '#9C7B52')
-    grad.addColorStop(1, '#EDEAE2')
-    ctx.fillStyle = grad
-    ctx.fillRect(0, 0, w, h)
-    // Ticks in the display unit: every 500 m, or every 1000 ft
-    ctx.strokeStyle = 'rgba(42,33,24,0.55)'
-    ctx.lineWidth = dpr
-    const lo = elevDisplay(min, units)
-    const hi = elevDisplay(max, units)
-    const step = elevTickStep(units)
-    const range = Math.max(hi - lo, 1)
-    for (let e = Math.ceil(lo / step) * step; e < hi; e += step) {
-      const x = ((e - lo) / range) * w
-      ctx.beginPath()
-      ctx.moveTo(x, 0)
-      ctx.lineTo(x, h * 0.45)
-      ctx.stroke()
+    const draw = () => {
+      const dpr = window.devicePixelRatio || 1
+      const w = Math.round(canvas.clientWidth * dpr)
+      const h = Math.round(canvas.clientHeight * dpr)
+      if (w === 0 || h === 0) return
+      canvas.width = w
+      canvas.height = h
+      const ctx = canvas.getContext('2d')!
+      const grad = ctx.createLinearGradient(0, 0, w, 0)
+      grad.addColorStop(0, '#4A7A52')
+      grad.addColorStop(0.35, '#97A567')
+      grad.addColorStop(0.6, '#C8B78A')
+      grad.addColorStop(0.82, '#9C7B52')
+      grad.addColorStop(1, '#EDEAE2')
+      ctx.fillStyle = grad
+      ctx.fillRect(0, 0, w, h)
+      // Ticks in the display unit: every 500 m, or every 1000 ft
+      ctx.strokeStyle = 'rgba(42,33,24,0.55)'
+      ctx.lineWidth = dpr
+      const lo = elevDisplay(min, units)
+      const hi = elevDisplay(max, units)
+      const step = elevTickStep(units)
+      const range = Math.max(hi - lo, 1)
+      for (let e = Math.ceil(lo / step) * step; e < hi; e += step) {
+        const x = ((e - lo) / range) * w
+        ctx.beginPath()
+        ctx.moveTo(x, 0)
+        ctx.lineTo(x, h * 0.45)
+        ctx.stroke()
+      }
+      ctx.strokeStyle = 'rgba(42,33,24,0.9)'
+      ctx.strokeRect(0.5 * dpr, 0.5 * dpr, w - dpr, h - dpr)
     }
-    ctx.strokeStyle = 'rgba(42,33,24,0.9)'
-    ctx.strokeRect(0.5 * dpr, 0.5 * dpr, w - dpr, h - dpr)
+    draw()
+    const ro = new ResizeObserver(draw)
+    ro.observe(canvas)
+    return () => ro.disconnect()
   }, [min, max, units])
   return (
     <div className="hypso">

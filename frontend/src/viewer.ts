@@ -434,7 +434,14 @@ export class Viewer {
   // terrain, and dropping a note onto the track is a normal thing to do
   private trackPicking = true
 
-  private pointerDown: { x: number; y: number; button: number } | null = null
+  private pointerDown: {
+    id: number
+    x: number
+    y: number
+    button: number
+    pointerType: string
+  } | null = null
+  private activePointers = new Set<number>()
   private camAnim: {
     fromPos: THREE.Vector3
     toPos: THREE.Vector3
@@ -519,6 +526,7 @@ export class Viewer {
 
     canvas.addEventListener('pointerdown', this.onPointerDown)
     canvas.addEventListener('pointerup', this.onPointerUp)
+    canvas.addEventListener('pointercancel', this.onPointerCancel)
 
     this.resizeObserver = new ResizeObserver(() => this.resize())
     this.resizeObserver.observe(canvas.parentElement ?? canvas)
@@ -1737,16 +1745,15 @@ export class Viewer {
    * against the heightfield so a track behind a ridge is not clickable
    * through the mountain.
    */
-  private pickTrack(px: number, py: number, rect: DOMRect): string | null {
+  private pickTrack(px: number, py: number, rect: DOMRect, thresh = 12): string | null {
     const hf = this.hfInternal
     if (!hf || this.trackRuns.length === 0) return null
-    const THRESH = 12
     const viewProj = new THREE.Matrix4().multiplyMatrices(
       this.camera.projectionMatrix,
       this.camera.matrixWorldInverse,
     )
     const b = new THREE.Vector4()
-    let bestD2 = THRESH * THRESH
+    let bestD2 = thresh * thresh
     let bestId: string | null = null
     const bestPoint = new THREE.Vector3()
     for (const run of this.trackRuns) {
@@ -1834,16 +1841,35 @@ export class Viewer {
   private onPointerDown = (e: PointerEvent): void => {
     this.northAnim = null
     this.camAnim = null
+    this.activePointers.add(e.pointerId)
+    if (this.activePointers.size > 1) {
+      // Multi-touch gesture (pinch/rotate): never treat finger lift as a tap
+      this.pointerDown = null
+      return
+    }
     if (e.button === 0) {
-      this.pointerDown = { x: e.clientX, y: e.clientY, button: e.button }
+      this.pointerDown = {
+        id: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        button: e.button,
+        pointerType: e.pointerType,
+      }
     }
   }
 
+  private onPointerCancel = (e: PointerEvent): void => {
+    this.activePointers.delete(e.pointerId)
+    if (this.pointerDown?.id === e.pointerId) this.pointerDown = null
+  }
+
   private onPointerUp = (e: PointerEvent): void => {
+    this.activePointers.delete(e.pointerId)
     const down = this.pointerDown
-    this.pointerDown = null
-    if (!down || e.button !== 0) return
-    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return
+    if (down?.id === e.pointerId) this.pointerDown = null
+    if (!down || down.id !== e.pointerId || e.button !== 0) return
+    const slop = down.pointerType === 'touch' ? 12 : 6
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > slop) return
     if (!this.hfInternal) return
 
     const rect = this.canvas.getBoundingClientRect()
@@ -1860,7 +1886,8 @@ export class Viewer {
     }
 
     if (this.trackPicking) {
-      const trackId = this.pickTrack(e.clientX - rect.left, e.clientY - rect.top, rect)
+      const trackThresh = down.pointerType === 'touch' ? 20 : 12
+      const trackId = this.pickTrack(e.clientX - rect.left, e.clientY - rect.top, rect, trackThresh)
       if (trackId) {
         this.events.onSelectOverlay(trackId)
         return
@@ -1941,6 +1968,7 @@ export class Viewer {
     this.resizeObserver.disconnect()
     this.canvas.removeEventListener('pointerdown', this.onPointerDown)
     this.canvas.removeEventListener('pointerup', this.onPointerUp)
+    this.canvas.removeEventListener('pointercancel', this.onPointerCancel)
     this.clearOverlayGroup()
     this.clearUserPosGroup()
     for (const [, tex] of this.pinTextures) tex.dispose()
