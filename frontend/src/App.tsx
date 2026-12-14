@@ -26,6 +26,7 @@ import {
   trackStats,
 } from './geo'
 import { exportStandaloneEpub } from './epub'
+import Help from './Help'
 import {
   boundsOfArea,
   encodeAreaHash,
@@ -2292,13 +2293,9 @@ export default function App() {
     <>
       <h2>Offline</h2>
       <p className="offline-note">
-        Peaks you open are cached on this device, and your tracks, photos, and
-        notes are saved as you go - so a reload with no signal still works.
-        On iPhone, use Share &rarr; Add to Home Screen: Safari wipes cached
-        data after 7 days without a visit, and home-screen apps are exempt.
-        Tap "My Position (GPS)" once while online to grant location
-        permission - your phone's GPS chip still works offline with no cell
-        signal.
+        Open your area and the map layers you’ll want before you lose signal.
+        MtnMkr saves your current trip on this device. Open Help for a checklist
+        and how to save a separate offline map.
       </p>
       <div className="offline-stat mono">
         {storage?.usageBytes != null
@@ -2385,8 +2382,7 @@ export default function App() {
 
           {offline && (
             <div className="banner offline-banner">
-              Offline - cached peaks still work. Search and new terrain need a
-              connection.
+              Offline - maps saved on this device still work. New terrain needs a connection.
             </div>
           )}
           {updateReady && (
@@ -2433,36 +2429,39 @@ export default function App() {
 
       <main className="stage">
         <canvas ref={canvasRef} />
-        {!isMobile && (
-          <button
-            className="panel-toggle"
-            title={panelOpen ? 'Hide panel' : 'Show panel'}
-            aria-label={panelOpen ? 'Hide the side panel' : 'Show the side panel'}
-            aria-expanded={panelOpen}
-            onClick={() => {
-              const next = !panelOpen
-              setPanelOpen(next)
-              localStorage.setItem('mtnmkr-panel', next ? 'open' : 'closed')
-            }}
-          >
-            {panelOpen ? '◂' : '▸'}
-          </button>
-        )}
-        {isMobile && meta && mode.type === 'idle' && (
-          <button
-            type="button"
-            className="mobile-title-pill"
-            title="View terrain details and settings"
-            onClick={() => {
-              setGpsOpen(false)
-              setTerrainSettingsOpen(true)
-              setMobileSheet('find')
-              setTerrainSettingsRequest((request) => request + 1)
-            }}
-          >
-            {center?.name ?? 'Unnamed area'}
-          </button>
-        )}
+        <div className="stage-tools">
+          {!isMobile && (
+            <button
+              className="panel-toggle"
+              title={panelOpen ? 'Hide panel' : 'Show panel'}
+              aria-label={panelOpen ? 'Hide the side panel' : 'Show the side panel'}
+              aria-expanded={panelOpen}
+              onClick={() => {
+                const next = !panelOpen
+                setPanelOpen(next)
+                localStorage.setItem('mtnmkr-panel', next ? 'open' : 'closed')
+              }}
+            >
+              {panelOpen ? '◂' : '▸'}
+            </button>
+          )}
+          <Help />
+          {isMobile && meta && mode.type === 'idle' && (
+            <button
+              type="button"
+              className="mobile-title-pill"
+              title="View terrain details and settings"
+              onClick={() => {
+                setGpsOpen(false)
+                setTerrainSettingsOpen(true)
+                setMobileSheet('find')
+                setTerrainSettingsRequest((request) => request + 1)
+              }}
+            >
+              {center?.name ?? 'Unnamed area'}
+            </button>
+          )}
+        </div>
         <button
           className="compass"
           title="Face north"
@@ -2651,8 +2650,7 @@ export default function App() {
           <div className="mobile-banners">
             {offline && (
               <div className="banner offline-banner">
-                Offline - cached peaks still work. Search and new terrain need a
-                connection.
+                Offline - maps saved on this device still work. New terrain needs a connection.
               </div>
             )}
             {updateReady && (
@@ -2770,8 +2768,7 @@ export default function App() {
                   </div>
                   {offline && (
                     <div className="banner offline-banner">
-                      Offline - cached peaks still work. Search and new terrain need a
-                      connection.
+                      Offline - maps saved on this device still work. New terrain needs a connection.
                     </div>
                   )}
                   {updateReady && (
