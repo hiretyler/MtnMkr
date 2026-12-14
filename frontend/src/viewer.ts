@@ -438,7 +438,7 @@ export class Viewer {
     id: number
     x: number
     y: number
-    button: number
+    slop: number
     pointerType: string
   } | null = null
   private activePointers = new Set<number>()
@@ -525,8 +525,10 @@ export class Viewer {
     canvas.insertAdjacentElement('afterend', this.labelRoot)
 
     canvas.addEventListener('pointerdown', this.onPointerDown)
+    canvas.addEventListener('pointermove', this.onPointerMove)
     canvas.addEventListener('pointerup', this.onPointerUp)
     canvas.addEventListener('pointercancel', this.onPointerCancel)
+    canvas.addEventListener('lostpointercapture', this.onPointerCancel)
 
     this.resizeObserver = new ResizeObserver(() => this.resize())
     this.resizeObserver.observe(canvas.parentElement ?? canvas)
@@ -1852,8 +1854,19 @@ export class Viewer {
         id: e.pointerId,
         x: e.clientX,
         y: e.clientY,
-        button: e.button,
+        slop: e.pointerType === 'touch' ? 12 : 6,
         pointerType: e.pointerType,
+      }
+    }
+  }
+
+  private onPointerMove = (e: PointerEvent): void => {
+    const down = this.pointerDown
+    if (!down || down.id !== e.pointerId) return
+    for (const point of [...(e.getCoalescedEvents?.() ?? []), e]) {
+      if (Math.hypot(point.clientX - down.x, point.clientY - down.y) > down.slop) {
+        this.pointerDown = null
+        return
       }
     }
   }
@@ -1868,8 +1881,7 @@ export class Viewer {
     const down = this.pointerDown
     if (down?.id === e.pointerId) this.pointerDown = null
     if (!down || down.id !== e.pointerId || e.button !== 0) return
-    const slop = down.pointerType === 'touch' ? 12 : 6
-    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > slop) return
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > down.slop) return
     if (!this.hfInternal) return
 
     const rect = this.canvas.getBoundingClientRect()
@@ -1967,8 +1979,10 @@ export class Viewer {
     this.renderer.setAnimationLoop(null)
     this.resizeObserver.disconnect()
     this.canvas.removeEventListener('pointerdown', this.onPointerDown)
+    this.canvas.removeEventListener('pointermove', this.onPointerMove)
     this.canvas.removeEventListener('pointerup', this.onPointerUp)
     this.canvas.removeEventListener('pointercancel', this.onPointerCancel)
+    this.canvas.removeEventListener('lostpointercapture', this.onPointerCancel)
     this.clearOverlayGroup()
     this.clearUserPosGroup()
     for (const [, tex] of this.pinTextures) tex.dispose()

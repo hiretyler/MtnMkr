@@ -274,6 +274,10 @@ export default function App() {
   const isCoarsePointer = useMediaQuery('(pointer: coarse)')
   const [mobileSheet, setMobileSheet] = useState<MobileSheet | null>(null)
   const [terrainSettingsOpen, setTerrainSettingsOpen] = useState(false)
+  const [terrainSettingsRequest, setTerrainSettingsRequest] = useState(0)
+  const terrainSettingsRef = useRef<HTMLDivElement>(null)
+  const mobileSheetElement = useRef<HTMLDivElement>(null)
+  const placementOrigin = useRef<MobileSheet | null>(null)
   const [vvh, setVvh] = useState<number | null>(null)
   const [kbOpen, setKbOpen] = useState(false)
   const autoOpenedFindRef = useRef(false)
@@ -347,10 +351,21 @@ export default function App() {
   const startPlacementMode = useCallback((next: Mode) => {
     setMode(next)
     if (isMobileRef.current) {
+      placementOrigin.current = mobileSheetRef.current
       setMobileSheet(null)
       setGpsOpen(false)
     }
   }, [])
+
+  const cancelPlacement = useCallback(() => {
+    setMode({ type: 'idle' })
+    if (isMobileRef.current) setMobileSheet(placementOrigin.current)
+    placementOrigin.current = null
+  }, [])
+
+  useEffect(() => {
+    if (terrainSettingsRequest) terrainSettingsRef.current?.scrollIntoView({ block: 'start' })
+  }, [terrainSettingsRequest])
 
   // Track visualViewport height on mobile so open sheets adapt cleanly above
   // the iOS/Android software keyboard without pushing inputs off-screen.
@@ -397,11 +412,13 @@ export default function App() {
             }
             setOverlays((prev) => [...prev, note])
             setSelectedId(note.id)
+            placementOrigin.current = null
             setMode({ type: 'idle' })
             if (isMobileRef.current) setMobileSheet('trip')
           } else if (m.type === 'place-photo' || m.type === 'move') {
             updateOverlay(m.id, { lon, lat })
             setSelectedId(m.id)
+            placementOrigin.current = null
             setMode({ type: 'idle' })
             if (isMobileRef.current) setMobileSheet('trip')
           } else {
@@ -491,7 +508,10 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setMode({ type: 'idle' })
+        if (modeRef.current.type !== 'idle') {
+          cancelPlacement()
+          return
+        }
         setResults([])
         setSearched(false)
         setPeakIndex(null)
@@ -503,7 +523,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [closeMobileSheet])
+  }, [cancelPlacement, closeMobileSheet])
 
   useEffect(() => {
     localStorage.setItem('mtnmkr-units', units)
@@ -641,6 +661,7 @@ export default function App() {
       opts?: { isPeak?: boolean; primaryKind?: LandmarkKind | null; skipPrebake?: boolean },
     ) => {
       const reqId = ++areaReqRef.current
+      const initiatingSheet = mobileSheetElement.current
       let radius = r ?? radiusKm
       let px = s ?? size
       const primaryKind = resolvePrimaryKind({
@@ -698,7 +719,9 @@ export default function App() {
         })
         lastHashRef.current = hash
         location.hash = hash
-        if (isMobileRef.current) setMobileSheet(null)
+        if (initiatingSheet && mobileSheetElement.current === initiatingSheet) {
+          setMobileSheet(null)
+        }
         return true
       } catch (e) {
         if (reqId !== areaReqRef.current) return
@@ -1662,6 +1685,25 @@ export default function App() {
 
   const searchAndLocateEl = (
     <>
+      <button
+        type="button"
+        className="gpx-locate-btn"
+        title="Pick or drop a GPX, KML, or KMZ file to build and center the terrain around it"
+        onClick={() => {
+          setPeakIndex(null)
+          setResults([])
+          setSearched(false)
+          centerTrackInput.current?.click()
+        }}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          handleDropFiles(Array.from(e.dataTransfer.files), true)
+        }}
+      >
+        Center on GPX Track
+      </button>
       <div className="search-wrap" ref={searchWrapRef}>
         <form onSubmit={onSearch} className="search-row">
           <input
@@ -1782,25 +1824,6 @@ export default function App() {
           </ul>
         )}
       </div>
-      <button
-        type="button"
-        className="gpx-locate-btn"
-        title="Pick or drop a GPX, KML, or KMZ file to build and center the terrain around it"
-        onClick={() => {
-          setPeakIndex(null)
-          setResults([])
-          setSearched(false)
-          centerTrackInput.current?.click()
-        }}
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={(e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          handleDropFiles(Array.from(e.dataTransfer.files), true)
-        }}
-      >
-        Center on GPX Track
-      </button>
     </>
   )
 
@@ -2434,6 +2457,7 @@ export default function App() {
               setGpsOpen(false)
               setTerrainSettingsOpen(true)
               setMobileSheet('find')
+              setTerrainSettingsRequest((request) => request + 1)
             }}
           >
             {center?.name ?? 'Unnamed area'}
@@ -2657,6 +2681,8 @@ export default function App() {
 
         {isMobile && mobileSheet && mode.type === 'idle' && (
           <div
+            key={mobileSheet}
+            ref={mobileSheetElement}
             className={
               mobileSheet === 'layers'
                 ? 'mobile-sheet mobile-sheet--layers'
@@ -2707,7 +2733,7 @@ export default function App() {
               {mobileSheet === 'find' && (
                 <>
                   {searchAndLocateEl}
-                  <div className="mobile-disclosure">
+                  <div className="mobile-disclosure" ref={terrainSettingsRef}>
                     <button
                       type="button"
                       className="disclosure-btn"
@@ -2778,7 +2804,7 @@ export default function App() {
               <button
                 type="button"
                 className="primary"
-                onClick={() => setMode({ type: 'idle' })}
+                onClick={cancelPlacement}
               >
                 Cancel
               </button>
